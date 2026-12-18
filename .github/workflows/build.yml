@@ -182,8 +182,10 @@ jobs:
           sudo mkdir -p "$OFOX_SRC" "$OFOX_OUT"
           sudo chown -R "$(id -u):$(id -g)" "$OFOX_SRC" "$OFOX_OUT"
 
-          # Run non-interactive sync for fox_12.1
+          # Run non-interactive sync for fox_12.1 (disable pipefail so SIGPIPE on `yes` after exit 0 succeeds)
+          set +o pipefail
           yes "" | ./orangefox_sync.sh --branch 12.1 --path "$OFOX_SRC"
+          set -o pipefail
 
           rm -rf "${OFOX_SRC}/device/realme/RMX3388"
           mkdir -p "${OFOX_SRC}/device/realme"
