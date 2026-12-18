@@ -171,7 +171,7 @@ class TestRMX3388OrangeFox(unittest.TestCase):
                     )
 
         # Verify prebuilt blobs exist and zero .img files exist under device/
-        for name in ("kernel", "dtbo", "RMX3388.dtb"):
+        for name in ("kernel", "dtbo", "dtb/RMX3388.dtb"):
             p = os.path.join(DT_DIR, "prebuilt", name)
             self.assertTrue(os.path.isfile(p) and os.path.getsize(p) > 0, f"Missing prebuilt {p}")
 
