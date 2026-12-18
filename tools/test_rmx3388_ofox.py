@@ -207,14 +207,14 @@ class TestRMX3388OrangeFox(unittest.TestCase):
                 res = subprocess.run([shell, "-n", script], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, f"{shell} -n failed on {script}: {res.stderr}")
 
-        # Verify FOX_AB_DEVICE and FOX_VIRTUAL_AB_DEVICE become unset even if pre-set
+        # Verify FOX_AB_DEVICE, FOX_VIRTUAL_AB_DEVICE, and obsolete OF_TARGET_DEVICES become unset even if pre-set
         probe_cmd = (
-            "export FOX_AB_DEVICE=1 FOX_VIRTUAL_AB_DEVICE=1 FOX_VERSION=old; "
+            "export FOX_AB_DEVICE=1 FOX_VIRTUAL_AB_DEVICE=1 OF_TARGET_DEVICES=old FOX_VERSION=old; "
             ". ./device/realme/RMX3388/vendorsetup.sh; "
             'printf "AB=%s\\nVAB=%s\\nMAINT=%s\\nPATCH=%s\\nOFDEV=%s\\nFOXDEV=%s\\nINST=%s\\nVAN=%s\\nVER=%s\\n" '
             '"${FOX_AB_DEVICE+SET}" "${FOX_VIRTUAL_AB_DEVICE+SET}" '
             '"$OF_MAINTAINER" "$FOX_MAINTAINER_PATCH_VERSION" '
-            '"$OF_TARGET_DEVICES" "$FOX_TARGET_DEVICES" '
+            '"${OF_TARGET_DEVICES+SET}" "$FOX_TARGET_DEVICES" '
             '"$FOX_RECOVERY_INSTALL_PARTITION" "$FOX_VANILLA_BUILD" "${FOX_VERSION+SET}"'
         )
         res = subprocess.run(["sh", "-c", probe_cmd], cwd=REPO_ROOT, capture_output=True, text=True)
@@ -224,7 +224,7 @@ class TestRMX3388OrangeFox(unittest.TestCase):
         self.assertEqual(vals["VAB"], "", "FOX_VIRTUAL_AB_DEVICE must be unset")
         self.assertEqual(vals["MAINT"], "Ayanokoji")
         self.assertEqual(vals["PATCH"], "1")
-        self.assertEqual(vals["OFDEV"], "RMX3388,RE54F3L1,oppo6833")
+        self.assertEqual(vals["OFDEV"], "", "OF_TARGET_DEVICES is obsolete in fox_12.1 and must remain unset")
         self.assertEqual(vals["FOXDEV"], "RMX3388,RE54F3L1,oppo6833")
         self.assertEqual(vals["INST"], "/dev/block/by-name/recovery")
         self.assertEqual(vals["VAN"], "1")

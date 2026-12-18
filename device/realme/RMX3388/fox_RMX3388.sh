@@ -6,11 +6,12 @@
 
 unset FOX_AB_DEVICE
 unset FOX_VIRTUAL_AB_DEVICE
+# fox_12.1 bootable/recovery/orangefox.mk errors if OF_TARGET_DEVICES is set
+unset OF_TARGET_DEVICES
 
 export OF_MAINTAINER="Ayanokoji"
 export FOX_MAINTAINER_PATCH_VERSION="1"
 export FOX_TARGET_DEVICES="RMX3388,RE54F3L1,oppo6833"
-export OF_TARGET_DEVICES="RMX3388,RE54F3L1,oppo6833"
 
 # Dedicated single-slot recovery and dynamic super mapper partitions
 export FOX_RECOVERY_INSTALL_PARTITION="/dev/block/by-name/recovery"
