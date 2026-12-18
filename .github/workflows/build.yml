@@ -161,6 +161,13 @@ jobs:
       - name: Inspect & invoke OrangeFox sync (fox_12.1)
         run: |
           set -euo pipefail
+          sudo curl -fsSL -o /usr/local/bin/repo https://storage.googleapis.com/git-repo-downloads/repo
+          sudo chmod 0755 /usr/local/bin/repo
+          export PATH="/usr/local/bin:${PATH}"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+          command -v repo
+          repo --version
+
           git config --global user.name "OrangeFox CI"
           git config --global user.email "ci@example.invalid"
           git config --global color.ui false
