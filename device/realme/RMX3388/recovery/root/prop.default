@@ -284,3 +284,15 @@ ro.build.fox_id=4af642d1-683e-49aa-9ffc-60a4d7e4c4b7
 
 sys.usb.configfs=1
 sys.usb.controller=musb-hdrc
+
+# Trustonic TEE / stock RMX3388 FBE metadata crypto
+ro.hardware.kmsetkey=trustonic
+ro.vendor.mtk_trustonic_tee_support=1
+fbe.metadata.wrappedkey=true
+ro.crypto.volume.filenames_mode=aes-256-cts
+ro.crypto.metadata.enabled=true
+ro.crypto.support_metadata_encrypt=true
+ro.crypto.uses_fs_ioc_add_encryption_key=true
+ro.crypto.volume.metadata.method=dm-default-key
+ro.crypto.dm_default_key.options_format.version=2
+ro.crypto.volume.options=::v2

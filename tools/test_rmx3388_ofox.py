@@ -50,6 +50,7 @@ SHELL_SCRIPTS = (
     "format-data.sh",
     "formatdata.sh",
     "ofox_touchfix.sh",
+    "ofox_tee.sh",
 )
 
 PREBUILT_ELFS = (
@@ -137,6 +138,9 @@ class TestRMX3388OrangeFox(unittest.TestCase):
             "TW_THEME := portrait_hdpi",
             "TW_MAX_BRIGHTNESS := 4095",
             "TW_DEFAULT_BRIGHTNESS := 2048",
+            "TW_INCLUDE_CRYPTO := true",
+            "TW_INCLUDE_CRYPTO_FBE := true",
+            "TW_INCLUDE_FBE_METADATA_DECRYPT := true",
         )
         for tok in required_tokens:
             self.assertIn(tok, board_cfg, f"Missing in BoardConfig.mk: {tok}")
@@ -161,10 +165,8 @@ class TestRMX3388OrangeFox(unittest.TestCase):
             f"Invalid AOSP partition(s) in BOARD_MAIN_PARTITION_LIST: {set(main_parts) - valid_aosp}",
         )
 
-        # Milestone 1: no FBE crypto flags or A/B recovery-as-boot flags
+        # No A/B recovery-as-boot flags
         for forbidden in (
-            "TW_INCLUDE_CRYPTO",
-            "TW_INCLUDE_CRYPTO_FBE",
             "AB_OTA_UPDATER",
             "BOARD_USES_RECOVERY_AS_BOOT",
         ):
@@ -265,6 +267,10 @@ class TestRMX3388OrangeFox(unittest.TestCase):
         self.assertIn("symlink /system/bin/partdmctl /system/bin/dmctl", rc)
         self.assertIn("/sys/class/leds/lcd-backlight/brightness", rc)
         self.assertIn("start ofox_touchfix", rc)
+        self.assertIn("mkdir /mnt/vendor/persist/mcRegistry 0771 system system", rc)
+        self.assertIn("export LD_LIBRARY_PATH /system/lib64:/vendor/lib64:/vendor/lib64/hw:/system/lib64/hw", rc)
+        self.assertIn("start ofox_tee", rc)
+        self.assertIn("service ofox_tee /system/bin/ofox_tee.sh", rc)
         self.assertNotIn("ofox_diag", rc)
         for legacy in ("nvt-touch-resume", "touch_probe", "mirror_slot0", "payload_tool"):
             self.assertNotIn(legacy, rc)
@@ -315,6 +321,53 @@ class TestRMX3388OrangeFox(unittest.TestCase):
         )
         prop_default = _read(os.path.join(DT_DIR, "recovery", "root", "prop.default"))
         self.assertIn("persist.sys.usb.config=adb", prop_default)
+        for prop in (
+            "ro.hardware.kmsetkey=trustonic",
+            "ro.vendor.mtk_trustonic_tee_support=1",
+            "fbe.metadata.wrappedkey=true",
+            "ro.crypto.volume.filenames_mode=aes-256-cts",
+            "ro.crypto.metadata.enabled=true",
+            "ro.crypto.support_metadata_encrypt=true",
+            "ro.crypto.uses_fs_ioc_add_encryption_key=true",
+            "ro.crypto.volume.metadata.method=dm-default-key",
+            "ro.crypto.dm_default_key.options_format.version=2",
+            "ro.crypto.volume.options=::v2",
+        ):
+            self.assertIn(prop, prop_default, f"Missing crypto property: {prop}")
+
+        root_dir = os.path.join(DT_DIR, "recovery", "root")
+        tee_sh = _read(os.path.join(root_dir, "system", "bin", "ofox_tee.sh"))
+        self.assertIn("mcDriverDaemon --P1 /mnt/vendor/persist/mcRegistry", tee_sh)
+        self.assertNotIn("*.drbin", tee_sh, "Do not pass all -r drbins: it exhausts Trustonic sessions")
+        vendor_manifest = _read(os.path.join(root_dir, "vendor", "etc", "vintf", "manifest.xml"))
+        self.assertIn("@1.0::IGatekeeper/default", vendor_manifest)
+        self.assertIn("@4.0::IKeymasterDevice/default", vendor_manifest)
+        self.assertTrue(os.path.islink(os.path.join(root_dir, "vendor", "lib64", "hw", "gatekeeper.mt6833.so")))
+        for rel in (
+            "system/bin/android.hardware.keymaster@4.0-service.trustonic",
+            "vendor/bin/mcDriverDaemon",
+            "vendor/bin/hw/android.hardware.gatekeeper@1.0-service",
+            "vendor/lib64/libMcClient.so",
+            "vendor/lib64/hw/libMcGatekeeper.so",
+            "system/lib64/libTEECommon.so",
+            "system/lib64/libkeymaster4support.so",
+            "system/lib64/libkeystore_parcelables.so",
+            "system/lib64/libsoft_attestation_cert.so",
+        ):
+            p = os.path.join(root_dir, rel)
+            self.assertTrue(os.path.isfile(p) and os.path.getsize(p) > 0, f"Missing TEE asset: {rel}")
+        mc_dir = os.path.join(root_dir, "vendor", "app", "mcRegistry")
+        mc_names = os.listdir(mc_dir)
+        for suffix in (".drbin", ".tlbin", ".tabin"):
+            self.assertTrue(any(n.endswith(suffix) for n in mc_names), f"mcRegistry missing {suffix} files")
+        for exe in (
+            "system/bin/android.hardware.keymaster@4.0-service.trustonic",
+            "system/bin/ofox_tee.sh",
+            "vendor/bin/mcDriverDaemon",
+            "vendor/bin/hw/android.hardware.gatekeeper@1.0-service",
+        ):
+            p = os.path.join(root_dir, exe)
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o755, f"{exe} must be executable")
 
     def test_mtp_patch_and_ci_wiring(self):
         patch_path = os.path.join(

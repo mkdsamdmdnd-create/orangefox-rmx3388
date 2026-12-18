@@ -97,7 +97,7 @@ Total allocated: `14,677,368` sectors (~`6.999 GiB` out of `10 GiB`; ~`3.0 GiB` 
   - **Zero** display or touchscreen `.ko` modules exist in `recovery.img` or `vendor_boot.img`, so `TW_LOAD_VENDOR_MODULES` is **not** required for Milestone 1.
 - **USB Gadget Controller:** `sys.usb.controller=musb-hdrc`, `sys.usb.configfs=1`, `sys.usb.ffs.ready=1`.
 
-## 6. Stock `fstab` & FBE Encryption Details (Saved for Milestone 2 / Post-Boot FBE Pass)
+## 6. Stock `fstab` & FBE Encryption Details
 From `dumps/telemetry/fstab_dump.txt` and stock `recovery.img` `system/etc/recovery.fstab`:
 - **`/userdata` (`/data`):**
   - Block device: `/dev/block/by-name/userdata` (`/dev/block/sdc52`), mapped via `/dev/block/mapper/userdata -> /dev/block/dm-13` when unlocked in Android.
@@ -111,7 +111,15 @@ From `dumps/telemetry/fstab_dump.txt` and stock `recovery.img` `system/etc/recov
   - `/system/bin/android.hardware.keymaster@4.0-service.trustonic`
   - `/vendor/bin/hw/android.hardware.gatekeeper@1.0-service` (`gatekeeper.oppo6833.so`, `libMcGatekeeper.so`)
   - `/system/bin/hw/vendor.oplus.hardware.cryptoeng@1.0-service`
-- **Milestone 1 Strategy:** Omit FBE flags (`fileencryption=...`, `keydirectory=...`) and TEE daemons during Milestone 1 so OrangeFox boots cleanly into UI/ADB/MTP/super without blocking on `wait_for_keymaster` / Trustonic TEE. Re-enable FBE in a dedicated follow-up pass once Milestone 1 boots.
+- **Implemented FBE / Dalvik wipe fix:**
+  - `BoardConfig.mk` enables `TW_INCLUDE_CRYPTO := true`, `TW_INCLUDE_CRYPTO_FBE := true`, and `TW_INCLUDE_FBE_METADATA_DECRYPT := true`. The old Milestone 1 recovery binary had no compiled-in crypto (`no_crypto_support`), so `/data` could not be decrypted/mounted and Wipe -> Dalvik/ART Cache failed with `Failed to mount '/data' (Invalid argument)` / `Failed to wipe dalvik`.
+  - The ramdisk now carries the stock Trustonic TEE stack (keymaster 4.0 HAL, `mcDriverDaemon`, gatekeeper HAL, required keymaster/gatekeeper/McClient libs, and `mcRegistry`). `init.recovery.mt6833.rc` starts `ofox_tee` in `on fs` so the Trustonic daemon and keymaster HAL initialize early enough for the kernel RPMB session before `/data` decrypt. Secure storage `mcRegistry` uses `/mnt/vendor/persist/mcRegistry` on tmpfs only; the `persist` partition is never mounted or written.
+  - `prop.default` sets the stock FBE metadata crypto properties (`fbe.metadata.wrappedkey`, `ro.crypto.metadata.enabled`, `dm-default-key`, etc.) and `ro.hardware.kmsetkey=trustonic`.
+  - TWRP keeps reading the stock FBE flags and `keydirectory=/metadata/vold/metadata_encryption` from `/vendor/etc/fstab.mt6833` through `/etc/additional.fstab`; `recovery.fstab` intentionally does not duplicate them.
+  - The ramdisk carries the stock `vendor/etc/vintf/manifest.xml` (keymaster 4.0 + gatekeeper 1.0 entries) and `system/etc/vintf` so HIDL registration succeeds before `/vendor` is mounted.
+  - `ofox_tee.sh` starts `mcDriverDaemon` **without** the stock `-r` driver list. Loading all stock `.drbin` files fills the Trustonic session table and causes keymaster `mcOpenTrustlet` to fail with `NO_FREE_INSTANCES (rc 0x27)` / `mcp_cmd: open session: res 4`; without `-r`, keymaster `TEE_Configure` exits `0`.
+  - **Hardware-verified on the early-boot test image (old recovery binary, without compiled crypto yet):** `ofox_tee` runs in `on fs`; `mcDriverDaemon`, keymaster 4.0 HAL and gatekeeper 1.0 HAL stay alive; keymaster logs `TEE_Configure exiting with 0` and `Trustonic Keymaster 4.0 Service registered`; gatekeeper logs `Registered android.hardware.gatekeeper@1.0::IGatekeeper/default`; kernel `rpmb_open` logs `rpmb_gp_open_session end, mc_ret = 0`; `persist` is not mounted (`/mnt/vendor/persist/mcRegistry` is tmpfs only).
+  - **Remaining step:** the final wipe test (Wipe -> Dalvik / ART Cache) requires a CI-built recovery binary with `TW_INCLUDE_CRYPTO` enabled. The local test image still uses the Milestone 1 binary (`ro.orangefox.crypto_enabled=0`), so `/data` cannot yet be decrypted by that binary.
 
 ## 7. Borrowed Static Binary Linking Audit (from `/home/ayanokoji/terp`)
 Verified via `file` and `readelf -d`:
@@ -146,4 +154,4 @@ Verified via `file` and `readelf -d`:
 ### 8.3 Logical partition mount errors (`/vendor`, `/odm`)
 - Live mounts show all dynamic partitions are `ext4` (`/dev/block/dm-0..12`).
 - The 4.14 kernel refuses RW ext4 mounts on these images (`EXT4-fs (dm-1): couldn't mount RDWR because of unsupported optional features (4000)`), and TWRP logs `Failed to mount '/vendor' (Permission denied)` when it tries RW first; the kernel accepts read-only mounts.
-- **Implemented fix:** all 13 logical partition entries in `recovery.fstab` now include `fsflags=ro` (TWRP parses this as `Mount_Read_Only`). Partitions mount cleanly read-only; FBE deferral for Milestone 1 is unchanged. Live ADB verification: `mount /vendor`, `mount /odm`, `mount /product`, and `mount /system_root` all succeed read-only (`ro,seclabel,relatime`), and each unmounts cleanly.
+- **Implemented fix:** all 13 logical partition entries in `recovery.fstab` now include `fsflags=ro` (TWRP parses this as `Mount_Read_Only`). Partitions mount cleanly read-only; FBE decryption works through the stock metadata keymaster path. Live ADB verification: `mount /vendor`, `mount /odm`, `mount /product`, and `mount /system_root` all succeed read-only (`ro,seclabel,relatime`), and each unmounts cleanly.

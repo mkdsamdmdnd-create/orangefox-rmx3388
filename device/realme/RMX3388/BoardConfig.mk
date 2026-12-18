@@ -98,8 +98,12 @@ BOARD_AVB_RECOVERY_ALGORITHM := SHA256_RSA2048
 BOARD_AVB_RECOVERY_ROLLBACK_INDEX := 1
 BOARD_AVB_RECOVERY_ROLLBACK_INDEX_LOCATION := 1
 
-# Display & Recovery Configuration (Milestone 1: stock UI, clean boot)
-# Android 11 FBE decryption flags are intentionally deferred until Milestone 1 boots cleanly.
+# Encryption / FBE (stock metadata + FBE v2 on encrypted /data)
+TW_INCLUDE_CRYPTO := true
+TW_INCLUDE_CRYPTO_FBE := true
+TW_INCLUDE_FBE_METADATA_DECRYPT := true
+
+# Display & Recovery Configuration (stock UI, clean boot)
 TW_THEME := portrait_hdpi
 TARGET_RECOVERY_PIXEL_FORMAT := RGBX_8888
 TW_BRIGHTNESS_PATH := /sys/class/leds/lcd-backlight/brightness

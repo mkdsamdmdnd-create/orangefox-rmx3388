@@ -2,10 +2,11 @@
 # Pure single-slot dynamic partitions (slot-count: 0, dedicated recovery partition).
 # Logical partition list verified from dumps/telemetry/lpdump.txt.
 #
-# NOTE (Milestone 1): Userdata FBE/metadata encryption flags are intentionally omitted
-# so first boot does not hang on keymaster/gatekeeper/TEE. After Milestone 1 boots cleanly,
-# restore the verified stock RMX3388 encryption flags documented in docs/device_analysis.md:
+# FBE/metadata encryption flags are read from /etc/additional.fstab, which TWRP
+# generates from the stock /vendor/etc/fstab.mt6833 at runtime:
 #   fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,keydirectory=/metadata/vold/metadata_encryption,fsverity
+# Decryption requires TW_INCLUDE_CRYPTO + metadata FBE decrypt and the early
+# Trustonic TEE services in init.recovery.mt6833.rc.
 
 # Logical partitions inside single-slot super (group: main)
 # fsflags=ro: the stock 4.14 kernel rejects RW ext4 mounts when a partition
