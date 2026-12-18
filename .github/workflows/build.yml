@@ -1,0 +1,282 @@
+name: Build OrangeFox fox_12.1 (RMX3388)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Static Checks & Offline Regression Tests
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clean broken Microsoft apt source & install verify dependencies
+        run: |
+          set -euo pipefail
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -q 'packages\.microsoft\.com' "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
+          if grep -q 'packages\.microsoft\.com' /etc/apt/sources.list 2>/dev/null; then
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils clang cpio gzip make p7zip-full python3
+
+      - name: Syntax, permission, shebang, ELF & FOX_* placement audit
+        run: |
+          set -euo pipefail
+          bash -n device/realme/RMX3388/fox_RMX3388.sh
+          sh -n device/realme/RMX3388/fox_RMX3388.sh
+          bash -n device/realme/RMX3388/vendorsetup.sh
+          sh -n device/realme/RMX3388/vendorsetup.sh
+
+          for s in device/realme/RMX3388/recovery/root/system/bin/*; do
+            [ -f "$s" ] || continue
+            [ -x "$s" ] || { echo "Not executable: $s" >&2; exit 1; }
+            if head -c 2 "$s" | grep -q '#!'; then
+              head -n 1 "$s" | grep -qx '#!/system/bin/sh' || {
+                echo "Expected #!/system/bin/sh shebang in $s" >&2
+                exit 1
+              }
+              sh -n "$s"
+              bash -n "$s"
+            else
+              readelf -d "$s" 2>&1 | grep -q "There is no dynamic section in this file" || {
+                echo "Expected static ELF binary: $s" >&2
+                readelf -d "$s" || true
+                exit 1
+              }
+            fi
+          done
+
+          python3 -m py_compile work/*.py work/src/*.py tools/*.py
+
+          # Audit all .mk files for zero FOX_* or OF_* variables
+          bad_mk=$(grep -rnE '^\s*[^#].*\b(FOX|OF)_[A-Z0-9_]+' device/realme/RMX3388 --include='*.mk' || true)
+          if [ -n "$bad_mk" ]; then
+            echo "ERROR: FOX_* / OF_* variables found inside .mk files:" >&2
+            echo "$bad_mk" >&2
+            exit 1
+          fi
+
+      - name: Compile-check C tools & freestanding AArch64 build helpers
+        run: |
+          set -euo pipefail
+          for src in dmctl.c dmremove.c flash_folder.c; do
+            clang -D__ANDROID_BUILD__ -O2 -Wall -Wextra -Werror \
+              -Wno-unused-parameter -Wno-unused-function \
+              -c "device/realme/RMX3388/tools/${src}" -o "/tmp/${src%.c}.o"
+          done
+          python3 work/src/build_dmremove.py \
+            --src device/realme/RMX3388/tools/dmremove.c \
+            --out /tmp/dmremove_ci
+          python3 -c 'import sys; sys.path.insert(0, "work/src"); from build_payload_tool import build_binary; build_binary("device/realme/RMX3388/tools/flash_folder.c", "/tmp/flash_folder_ci")'
+          file /tmp/dmremove_ci /tmp/flash_folder_ci
+
+      - name: Run all 5 offline regression test suites
+        run: |
+          set -euo pipefail
+          python3 tools/test_flash_folder.py
+          python3 tools/test_fb_translator.py
+          python3 tools/test_lpmeta_regression.py
+          python3 tools/test_gsi_flash.py
+          python3 tools/test_rmx3388_ofox.py
+
+  build-orangefox:
+    name: Build OrangeFox fox_12.1 Recovery Image
+    needs: verify
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Clean broken Microsoft apt source & install AOSP/OrangeFox build dependencies
+        run: |
+          set -euo pipefail
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -q 'packages\.microsoft\.com' "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
+          if grep -q 'packages\.microsoft\.com' /etc/apt/sources.list 2>/dev/null; then
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            aria2 bc bison build-essential ccache clang cpio curl flex \
+            g++-multilib gcc-multilib git gnupg gperf gzip imagemagick \
+            lib32ncurses5-dev lib32readline-dev lib32z1-dev libelf-dev \
+            liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev \
+            libxml2 libxml2-utils lzip lzop make p7zip-full patchelf \
+            pngcrush python-is-python3 python3 rsync schedtool \
+            squashfs-tools unzip xsltproc zip zlib1g-dev
+
+      - name: Free runner disk space & configure 16 GiB /mnt/swapfile
+        run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/share/chromium || true
+          sudo docker system prune -af || true
+
+          if [ ! -f /mnt/swapfile ]; then
+            sudo fallocate -l 16G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=16384 status=none
+            sudo chmod 600 /mnt/swapfile
+            sudo mkswap /mnt/swapfile
+          fi
+          sudo swapon /mnt/swapfile
+          sudo sysctl -w vm.swappiness=20
+
+          echo "=== Disk & Memory Layout ==="
+          df -h / /mnt
+          free -h
+
+          # Pick the partition with more free space for OrangeFox source, and split OUT_DIR if helpful
+          ROOT_AVAIL_MB=$(df --output=avail -BM / | tail -n 1 | tr -dc '0-9')
+          MNT_AVAIL_MB=$(df --output=avail -BM /mnt | tail -n 1 | tr -dc '0-9')
+          if [ "$MNT_AVAIL_MB" -ge "$ROOT_AVAIL_MB" ]; then
+            echo "OFOX_SRC=/mnt/ofox-build" >> "$GITHUB_ENV"
+            echo "OFOX_OUT=/ofox-out" >> "$GITHUB_ENV"
+          else
+            echo "OFOX_SRC=/ofox-build" >> "$GITHUB_ENV"
+            echo "OFOX_OUT=/mnt/ofox-out" >> "$GITHUB_ENV"
+          fi
+
+      - name: Inspect & invoke OrangeFox sync (fox_12.1)
+        run: |
+          set -euo pipefail
+          git config --global user.name "OrangeFox CI"
+          git config --global user.email "ci@example.invalid"
+          git config --global color.ui false
+
+          git clone https://gitlab.com/OrangeFox/sync.git "${RUNNER_TEMP}/ofox_sync"
+          cd "${RUNNER_TEMP}/ofox_sync"
+          echo "=== OrangeFox sync README.md (head) ==="
+          sed -n '1,120p' README.md || true
+          echo "=== OrangeFox sync script branch options ==="
+          grep -nE 'branch|path|12\.1|fox_' orangefox_sync.sh | head -n 40 || true
+
+          sudo mkdir -p "$OFOX_SRC" "$OFOX_OUT"
+          sudo chown -R "$(id -u):$(id -g)" "$OFOX_SRC" "$OFOX_OUT"
+
+          # Run non-interactive sync for fox_12.1
+          yes "" | ./orangefox_sync.sh --branch 12.1 --path "$OFOX_SRC"
+
+          rm -rf "${OFOX_SRC}/device/realme/RMX3388"
+          mkdir -p "${OFOX_SRC}/device/realme"
+          cp -a "${GITHUB_WORKSPACE}/repo/device/realme/RMX3388" "${OFOX_SRC}/device/realme/RMX3388"
+
+      - name: Audit synced fox_12.1 flags & build recoveryimage
+        shell: bash
+        run: |
+          set -eo pipefail
+          cd "$OFOX_SRC"
+
+          echo "=== Inspecting synced fox_12.1 flag handling ==="
+          grep -rnE 'FOX_AB_DEVICE|FOX_VIRTUAL_AB_DEVICE|OF_TARGET_DEVICES|FOX_TARGET_DEVICES|FOX_RECOVERY_(INSTALL|BOOT|SYSTEM|VENDOR)_PARTITION' \
+            vendor/recovery/ bootable/recovery/ 2>/dev/null | head -n 60 || true
+
+          # Fail if FOX_AB_DEVICE or FOX_VIRTUAL_AB_DEVICE gets set for single-slot RMX3388
+          source device/realme/RMX3388/fox_RMX3388.sh
+          if [ -n "${FOX_AB_DEVICE+set}" ] || [ -n "${FOX_VIRTUAL_AB_DEVICE+set}" ]; then
+            echo "ERROR: FOX_AB_DEVICE or FOX_VIRTUAL_AB_DEVICE must remain unset for single-slot RMX3388" >&2
+            exit 1
+          fi
+
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL="C"
+          export GOGC=50
+          export GOMAXPROCS=2
+          export OUT_DIR_COMMON_BASE="$OFOX_OUT"
+
+          source build/envsetup.sh
+          source device/realme/RMX3388/fox_RMX3388.sh
+          lunch twrp_RMX3388-eng
+
+          renice -n 10 $$ >/dev/null 2>&1 || true
+
+          MON_PID=""
+          cleanup_mon() {
+            [ -n "$MON_PID" ] && kill "$MON_PID" 2>/dev/null || true
+          }
+          trap cleanup_mon EXIT
+
+          (
+            while true; do
+              sleep 60
+              echo "=== HEARTBEAT $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h
+              df -h / /mnt
+              ps -eo pid,pcpu,pmem,rss,comm --sort=-rss | head -n 6
+            done
+          ) &
+          MON_PID=$!
+
+          mka -j3 adbd recoveryimage
+
+          cleanup_mon
+          trap - EXIT
+
+      - name: Verify built recovery image, ramdisk & hashes
+        run: |
+          set -euo pipefail
+          OUT_DIR="${OFOX_OUT}/$(basename "$OFOX_SRC")/target/product/RMX3388"
+          if [ ! -d "$OUT_DIR" ]; then
+            OUT_DIR="${OFOX_SRC}/out/target/product/RMX3388"
+          fi
+          IMG="${OUT_DIR}/recovery.img"
+          test -f "$IMG"
+
+          SIZE=$(stat -c '%s' "$IMG")
+          echo "Built recovery.img size: ${SIZE} bytes (max 134217728 bytes)"
+          test "$SIZE" -le 134217728
+
+          # Verify ramdisk integrity, single-slot safety & script permissions
+          python3 "${GITHUB_WORKSPACE}/repo/work/verify_rmx3388.py" "$IMG"
+
+          mkdir -p "${RUNNER_TEMP}/unpacked"
+          python3 "${GITHUB_WORKSPACE}/repo/work/unpack_boot.py" "$IMG" "${RUNNER_TEMP}/unpacked" --extract
+          for bin in partdmctl dmremove flash_folder 7zz lpmeta lpfix.sh vbmeta-flash.sh fb_script_runner.sh fb_shim gsi_flash.sh format-data.sh formatdata.sh; do
+            target="${RUNNER_TEMP}/unpacked/root/system/bin/${bin}"
+            test -x "$target" || { echo "Missing or non-executable in built ramdisk: $target" >&2; exit 1; }
+          done
+
+          echo "=== Dynamic library check on recovery binaries ==="
+          for f in "${RUNNER_TEMP}/unpacked/root/system/bin/"*; do
+            [ -f "$f" ] || continue
+            if file "$f" | grep -q ELF; then
+              echo "--- $f ---"
+              readelf -d "$f" 2>/dev/null | grep -E 'NEEDED|no dynamic section' || true
+            fi
+          done
+
+          mkdir -p "${RUNNER_TEMP}/artifacts"
+          cp -v "$IMG" "${RUNNER_TEMP}/artifacts/recovery.img"
+          find "$OUT_DIR" -maxdepth 1 -type f -name 'OrangeFox*.zip' -exec cp -v {} "${RUNNER_TEMP}/artifacts/" \;
+
+          echo "=== Output Artifact Checksums ==="
+          md5sum "${RUNNER_TEMP}/artifacts/"*
+          sha256sum "${RUNNER_TEMP}/artifacts/"*
+
+      - name: Upload OrangeFox RMX3388 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: orangefox-fox_12.1-RMX3388
+          path: ${{ runner.temp }}/artifacts/*
+          retention-days: 14

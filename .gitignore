@@ -1,0 +1,14 @@
+# Local stock dumps and build outputs (never commit)
+dumps/
+out/
+*.img
+*.bin
+*.zip
+*.tar
+*.gz
+*.xz
+*.7z
+__pycache__/
+*.pyc
+.DS_Store
+tmp/

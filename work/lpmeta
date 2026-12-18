@@ -1,0 +1,772 @@
+#!/system/bin/sh
+# lpmeta - inspect and resize single-slot logical partitions inside super (RMX3388).
+#
+# Single-slot (slot-count: 0) adaptation for Realme 9 5G (RMX3388):
+#   * Uses metadata slot 0 directly (no _a/_b slot suffixes).
+#   * Preserves all Realme dynamic partitions (system, vendor, product, odm,
+#     my_product, my_engineering, my_heytap, my_stock, my_region, my_carrier,
+#     my_preload, my_company, my_manifest).
+#   * Preserves the ${HSZ} save/restore fix in collect_used() so scanning never
+#     corrupts the caller's metadata buffer or header globals.
+#
+# Usage:
+#   lpmeta info                  list partitions, extents and free gaps
+#   lpmeta free                  free space inside super
+#   lpmeta grow <part> <MiB>     grow a partition to <MiB> total (appends extent)
+#   lpmeta grow-by <part> <MiB>  grow a partition by +<MiB>
+#   lpmeta grow-max <part>       grow a partition into the largest free gap
+#   lpmeta shrink <part> <MiB>   shrink a partition to <MiB> total
+#   lpmeta delete <part>         free a partition's space (0 extents)
+#   lpmeta fs <part>             e2fsck + resize2fs the mounted dm device
+#   lpmeta dm-args <part>        print <super>:<start>:<sectors> extent specs
+#   lpmeta check                 verify liblp checksums, bounds & overlaps
+#   lpmeta groups                list partition groups with sizes
+#   lpmeta list [substr]         list partitions, optionally filtered
+#   lpmeta size <part>           print one partition size in MiB
+#   lpmeta cow-list              list *-cow remnants in metadata
+#   lpmeta repair-meta           restore damaged primary/backup copy from twin
+#   lpmeta --version
+#
+# LP_SUPER=/path/to/super-copy runs against a file instead of the block device.
+
+set -u
+
+case "${1:-}" in
+    --version|-V) echo "lpmeta 1.2 (RMX3388)"; exit 0 ;;
+esac
+
+TMP=/tmp/lpmeta
+mkdir -p "$TMP" || exit 1
+BASE=12288                       # 4096 reserved + 2 * 4096 geometry
+SECTOR=512
+
+die() { echo "lpmeta: $*" >&2; exit 1; }
+log() { echo "lpmeta: $*"; }
+
+u32() { od -An -tu4 -j "$2" -N 4 "$1" 2>/dev/null | tr -d ' \t\n'; }
+h32() { od -An -tx4 -j "$2" -N 4 "$1" 2>/dev/null | tr -d ' \t\n'; }
+u64() {   # little-endian u64 from two u32 halves
+    lo=$(u32 "$1" "$2")
+    hi=$(u32 "$1" $(($2 + 4)))
+    [ -z "$lo" ] && { echo 0; return; }
+    [ -z "$hi" ] && hi=0
+    echo $((lo + hi * 4294967296))
+}
+le32() {
+    v=$(( $1 & 0xFFFFFFFF ))
+    printf '%b' "$(printf '\\0%03o\\0%03o\\0%03o\\0%03o' \
+        $((v & 255)) $(( (v >> 8) & 255 )) $(( (v >> 16) & 255 )) $(( (v >> 24) & 255 )))"
+}
+put32() { le32 "$2" | dd of="$1" bs=1 seek="$3" count=4 conv=notrunc 2>/dev/null; }
+hexstr() { dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null | sha256sum | cut -c1-64; }
+hex2bin() {
+    h="$1"
+    o=""
+    while [ -n "$h" ]; do
+        tail=${h#??}
+        byte=${h%$tail}
+        h=$tail
+        d=$((0x$byte))
+        t=$(printf '%03o' "$d")
+        o="${o}\\0${t}"
+    done
+    printf '%b' "$o"
+}
+mi() { echo $(( $1 * 2048 )); }            # MiB -> sectors
+mm() { echo $(( ($1 + 2047) / 2048 )); }   # sectors -> MiB (rounded up)
+
+# size of the ext4 filesystem on $1, in bytes (0 if unknown/not present)
+fs_size_bytes() {
+    dev=$1
+    [ -e "$dev" ] || { echo 0; return; }
+    real=$(readlink -f "$dev" 2>/dev/null); [ -n "$real" ] && [ -e "$real" ] || real=$dev
+    if command -v dumpe2fs >/dev/null 2>&1; then
+        bc=$(dumpe2fs -h "$real" 2>/dev/null | awk '/^Block count:/{print $3; exit}')
+        bs=$(dumpe2fs -h "$real" 2>/dev/null | awk '/^Block size:/{print $3; exit}')
+        [ -n "$bc" ] && [ -n "$bs" ] && { echo $((bc * bs)); return; }
+    fi
+    if command -v tune2fs >/dev/null 2>&1; then
+        bc=$(tune2fs -l "$real" 2>/dev/null | awk '/^Block count:/{print $3; exit}')
+        bs=$(tune2fs -l "$real" 2>/dev/null | awk '/^Block size:/{print $3; exit}')
+        [ -n "$bc" ] && [ -n "$bs" ] && { echo $((bc * bs)); return; }
+    fi
+    # manual ext4 superblock parse (superblock sits at byte 1024)
+    lo=$(od -An -tu4 -j 1028 -N 4 "$real" 2>/dev/null | tr -d ' \t\n')
+    hi=$(od -An -tu4 -j 1360 -N 4 "$real" 2>/dev/null | tr -d ' \t\n')
+    logbs=$(od -An -tu4 -j 1048 -N 4 "$real" 2>/dev/null | tr -d ' \t\n')
+    [ -n "$lo" ] && [ -n "$logbs" ] || { echo 0; return; }
+    [ -z "$hi" ] && hi=0
+    blocks=$((lo + hi * 4294967296))
+    bsize=$((1024 << logbs))
+    echo $((blocks * bsize))
+}
+
+# unmount every mountpoint backed by $1 (and the device itself)
+unmount_dev() {
+    dev=$1
+    real=$(readlink -f "$dev" 2>/dev/null); [ -n "$real" ] && [ -e "$real" ] || real=$dev
+    while :; do
+        mp=$(awk -v d="$real" '{ if ($1==d) {print $2; exit} }' /proc/mounts)
+        [ -z "$mp" ] && break
+        umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || break
+    done
+    while :; do
+        mp=$(awk -v d="$dev" '{ if ($1==d) {print $2; exit} }' /proc/mounts)
+        [ -z "$mp" ] && break
+        umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || break
+    done
+    umount "$dev" 2>/dev/null || true
+    umount "$real" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------- super + metadata
+SUPER=${LP_SUPER:-}
+if [ -z "$SUPER" ]; then
+    for c in /dev/block/by-name/super /dev/block/platform/bootdevice/by-name/super \
+             /dev/block/platform/11270000.ufshci/by-name/super /dev/block/sdc50; do
+        [ -e "$c" ] && { SUPER=$c; break; }
+    done
+fi
+[ -n "$SUPER" ] && [ -e "$SUPER" ] || die "super partition not found"
+
+if [ -b "$SUPER" ]; then
+    SUPER_BYTES=$(blockdev --getsize64 "$SUPER" 2>/dev/null || echo 0)
+else
+    SUPER_BYTES=$(stat -c %s "$SUPER" 2>/dev/null || echo 0)
+fi
+[ "${SUPER_BYTES:-0}" -gt 0 ] || die "cannot read the size of $SUPER"
+
+dd if="$SUPER" of="$TMP/geom" bs=4096 skip=1 count=1 2>/dev/null
+[ "$(h32 "$TMP/geom" 0)" = "616c4467" ] || die "no liblp geometry in $SUPER"
+MAX=$(u32 "$TMP/geom" 40)
+SLOTS=$(u32 "$TMP/geom" 44)
+[ -n "$MAX" ] && [ "$MAX" -ge 4096 ] 2>/dev/null || die "implausible metadata_max_size"
+[ -n "$SLOTS" ] && [ "$SLOTS" -ge 1 ] 2>/dev/null || die "implausible slot count"
+
+# Single-slot device: metadata slot 0 is always active (override via LP_SLOT if testing).
+SLOT_IDX=${LP_SLOT:-0}
+case "$SLOT_IDX" in
+    *[!0-9]*|"") SLOT_IDX=0 ;;
+esac
+
+meta_off() {   # $1 = slot, $2 = primary|backup
+    if [ "$2" = primary ]; then echo $((BASE + MAX * $1))
+    else echo $((BASE + MAX * SLOTS + MAX * $1)); fi
+}
+META=$TMP/meta
+HDR=$TMP/hdr
+
+load_slot_kind() {   # reads slot $1 copy $2 (primary|backup) into META/HDR
+    off=$(meta_off "$1" "$2")
+    dd if="$SUPER" of="$HDR" bs=1 skip="$off" count=512 2>/dev/null
+    [ "$(h32 "$HDR" 0)" = "414c5030" ] || return 1
+    HSZ=$(u32 "$HDR" 8); TSZ=$(u32 "$HDR" 44)
+    [ "$HSZ" -gt 0 ] 2>/dev/null && [ "$HSZ" -le 4096 ] || return 1
+    dd if="$SUPER" of="$META" bs=1 skip="$off" count=$((HSZ + TSZ)) 2>/dev/null
+    P_OFF=$(u32 "$META" 80); P_NUM=$(u32 "$META" 84); P_ES=$(u32 "$META" 88)
+    E_OFF=$(u32 "$META" 92); E_NUM=$(u32 "$META" 96); E_ES=$(u32 "$META" 100)
+    G_OFF=$(u32 "$META" 104); G_NUM=$(u32 "$META" 108); G_ES=$(u32 "$META" 112)
+    B_OFF=$(u32 "$META" 116); B_NUM=$(u32 "$META" 120); B_ES=$(u32 "$META" 124)
+    [ "$P_ES" = 52 ] && [ "$E_ES" -ge 20 ] && [ "$E_ES" -le 64 ] || return 1
+    SLOT_LOADED=$1
+    return 0
+}
+
+load_slot() {   # reads metadata of slot $1 into META/HDR, falling back to backup
+    load_slot_kind "$1" primary || load_slot_kind "$1" backup
+}
+
+p_ent() { echo $((HSZ + P_OFF + $1 * P_ES)); }
+e_ent() { echo $((HSZ + E_OFF + $1 * E_ES)); }
+e_start() { u32 "$META" $(( $(e_ent "$1") + 12 )); }
+e_sectors() { u64 "$META" $(e_ent "$1"); }
+e_type() { u32 "$META" $(( $(e_ent "$1") + 8 )); }
+p_name() { dd if="$META" bs=1 skip="$(p_ent "$1")" count=36 2>/dev/null | tr -d '\000'; }
+p_first() { u32 "$META" $(( $(p_ent "$1") + 40 )); }
+p_count() { u32 "$META" $(( $(p_ent "$1") + 44 )); }
+p_group() { u32 "$META" $(( $(p_ent "$1") + 48 )); }
+g_ent() { echo $((HSZ + G_OFF + $1 * G_ES)); }
+g_name() { dd if="$META" bs=1 skip="$(g_ent "$1")" count=36 2>/dev/null | tr -d '\000'; }
+g_max() { u64 "$META" $(( $(g_ent "$1") + 40 )); }
+
+find_part() {   # $1 = exact partition name (single-slot, no _a/_b suffix); echoes index
+    want=$1
+    i=0
+    while [ "$i" -lt "$P_NUM" ]; do
+        n=$(p_name "$i")
+        [ "$n" = "$want" ] && { echo "$i"; return 0; }
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# Occupied sectors of the active single-slot metadata, one "start end" pair per line.
+# Preserves the ${HSZ} save/restore fix so scanning never corrupts caller globals.
+collect_used() {
+    rm -f "$TMP/meta.saved" "$TMP/globals.saved" 2>/dev/null || true
+    if [ -n "${HSZ:-}" ]; then
+        cp -f "$META" "$TMP/meta.saved" 2>/dev/null || true
+        printf '%s\n' "${HSZ:-}" "${TSZ:-}" "${P_OFF:-}" "${P_NUM:-}" "${P_ES:-}" \
+            "${E_OFF:-}" "${E_NUM:-}" "${E_ES:-}" "${G_OFF:-}" "${G_NUM:-}" "${G_ES:-}" \
+            "${B_OFF:-}" "${B_NUM:-}" "${B_ES:-}" "${SLOT_LOADED:-}" \
+            > "$TMP/globals.saved" 2>/dev/null || true
+    fi
+    : > "$TMP/used"
+    if load_slot "$SLOT_IDX"; then
+        cu_i=0
+        while [ "$cu_i" -lt "$P_NUM" ]; do
+            cu_first=$(p_first "$cu_i")
+            cu_num=$(p_count "$cu_i")
+            cu_j=0
+            while [ "$cu_j" -lt "$cu_num" ]; do
+                if [ "$(e_type $((cu_first + cu_j)))" = 0 ]; then
+                    cu_s=$(e_start $((cu_first + cu_j)))
+                    cu_l=$(e_sectors $((cu_first + cu_j)))
+                    echo "$cu_s $((cu_s + cu_l))" >> "$TMP/used"
+                fi
+                cu_j=$((cu_j + 1))
+            done
+            cu_i=$((cu_i + 1))
+        done
+    fi
+    sort -n -k1,1 "$TMP/used"
+    if [ -f "$TMP/meta.saved" ]; then cp -f "$TMP/meta.saved" "$META" 2>/dev/null; fi
+    if [ -f "$TMP/globals.saved" ]; then
+        { read -r HSZ; read -r TSZ; read -r P_OFF; read -r P_NUM; read -r P_ES;
+          read -r E_OFF; read -r E_NUM; read -r E_ES; read -r G_OFF; read -r G_NUM;
+          read -r G_ES; read -r B_OFF; read -r B_NUM; read -r B_ES; read -r SLOT_LOADED; } \
+            < "$TMP/globals.saved" 2>/dev/null || true
+    fi
+}
+
+free_gaps() {   # "start end" for every gap, from 1 MiB upwards
+    limit=$((SUPER_BYTES / SECTOR))
+    cur=2048
+    ( collect_used ) > "$TMP/used.pairs"     # subshell: keeps our globals
+    while read -r s e; do
+        [ -z "${s:-}" ] && continue
+        [ "$s" -gt "$cur" ] && echo "$cur $s"
+        [ "$e" -gt "$cur" ] && cur=$e
+    done < "$TMP/used.pairs"
+    [ "$cur" -lt "$limit" ] && echo "$cur $limit"
+    return 0
+}
+
+used_group() {   # total sectors used in group $1
+    grp=$1
+    ug_t=0
+    ug_i=0
+    while [ "$ug_i" -lt "$P_NUM" ]; do
+        if [ "$(p_group "$ug_i")" = "$grp" ]; then
+            ug_first=$(p_first "$ug_i")
+            ug_num=$(p_count "$ug_i")
+            ug_j=0
+            while [ "$ug_j" -lt "$ug_num" ]; do
+                ug_t=$((ug_t + $(e_sectors $((ug_first + ug_j)))))
+                ug_j=$((ug_j + 1))
+            done
+        fi
+        ug_i=$((ug_i + 1))
+    done
+    echo "$ug_t"
+}
+
+# ---------------------------------------------------------------- rebuild + write
+emit_extent() {   # $1 = sectors, $2 = start sector; one LpMetadataExtent
+    { le32 "$1"; le32 0; le32 0; le32 "$2"; le32 0; } >> "$TMP/ext.tmp"
+    have=20
+    while [ "$have" -lt "$E_ES" ]; do printf '\0' >> "$TMP/ext.tmp"; have=$((have + 1)); done
+}
+
+rebuild() {
+    target=$1
+    list=$2
+    rb_idx=0
+    load_slot "$SLOT_IDX" 2>/dev/null || true
+    : > "$TMP/par.tmp"
+    : > "$TMP/ext.tmp"
+
+    rb_i=0
+    while [ "$rb_i" -lt "$P_NUM" ]; do
+        dd if="$META" of="$TMP/entry" bs=1 skip="$(p_ent "$rb_i")" count=52 2>/dev/null
+        if [ "$rb_i" = "$target" ]; then
+            count=$(sed '/^[[:space:]]*$/d' "$list" 2>/dev/null | wc -l | tr -d ' ')
+            while read -r s st; do
+                [ -z "${s:-}" ] && continue
+                emit_extent "$s" "$st"
+            done < "$list"
+        else
+            rb_first=$(p_first "$rb_i")
+            rb_num=$(p_count "$rb_i")
+            count=$rb_num
+            rb_j=0
+            while [ "$rb_j" -lt "$rb_num" ]; do
+                dd if="$META" bs=1 skip="$(e_ent $((rb_first + rb_j)))" count="$E_ES" 2>/dev/null \
+                    >> "$TMP/ext.tmp"
+                rb_j=$((rb_j + 1))
+            done
+        fi
+        put32 "$TMP/entry" "$rb_idx" 40
+        put32 "$TMP/entry" "$count" 44
+        cat "$TMP/entry" >> "$TMP/par.tmp"
+        rb_idx=$((rb_idx + count))
+        rb_i=$((rb_i + 1))
+    done
+
+    new_e_off=$((P_NUM * P_ES))
+    new_e_size=$((rb_idx * E_ES))
+    new_g_off=$((new_e_off + new_e_size))
+    new_b_off=$((new_g_off + G_NUM * G_ES))
+    new_tsz=$((new_b_off + B_NUM * B_ES))
+
+    dd if="$META" of="$TMP/g.tmp" bs=1 skip=$((HSZ + G_OFF)) count=$((G_NUM * G_ES)) 2>/dev/null
+    dd if="$META" of="$TMP/b.tmp" bs=1 skip=$((HSZ + B_OFF)) count=$((B_NUM * B_ES)) 2>/dev/null
+
+    cat "$TMP/par.tmp" "$TMP/ext.tmp" "$TMP/g.tmp" "$TMP/b.tmp" > "$TMP/tables"
+
+    dd if="$META" of="$TMP/new" bs=1 count="$HSZ" 2>/dev/null
+    cat "$TMP/tables" >> "$TMP/new"
+
+    put32 "$TMP/new" 0 80                           # partition table offset (always 0)
+    put32 "$TMP/new" "$new_tsz" 44                    # tables_size
+    put32 "$TMP/new" "$new_e_off" 92                  # extents offset
+    put32 "$TMP/new" "$rb_idx" 96                     # extents count
+    put32 "$TMP/new" "$new_g_off" 104                 # groups offset
+    put32 "$TMP/new" "$new_b_off" 116                 # block devices offset
+
+    # reseal: tables checksum, then header checksum over the header with it zeroed
+    hex2bin "$(hexstr "$TMP/new" "$HSZ" "$new_tsz")" \
+        | dd of="$TMP/new" bs=1 seek=48 count=32 conv=notrunc 2>/dev/null
+    dd if=/dev/zero of="$TMP/z32" bs=32 count=1 2>/dev/null
+    dd if="$TMP/z32" of="$TMP/new" bs=1 seek=12 count=32 conv=notrunc 2>/dev/null
+    hex2bin "$(hexstr "$TMP/new" 0 "$HSZ")" \
+        | dd of="$TMP/new" bs=1 seek=12 count=32 conv=notrunc 2>/dev/null
+
+    size=$(stat -c %s "$TMP/new")
+    [ "$size" -le "$MAX" ] || die "new metadata ($size bytes) does not fit in one slot"
+}
+
+save_metadata() {   # writes $TMP/new to primary + backup of the loaded slot
+    dd if="$SUPER" of="$TMP/rollback.bin" bs=4096 \
+        count=$(((BASE + MAX * SLOTS * 2 + 4095) / 4096)) 2>/dev/null
+    for kind in primary backup; do
+        off=$(meta_off "$SLOT_LOADED" "$kind")
+        dd if=/dev/zero of="$SUPER" bs=1 seek="$off" count="$MAX" conv=notrunc 2>/dev/null || true
+        dd if="$TMP/new" of="$SUPER" bs=1 seek="$off" conv=notrunc 2>/dev/null \
+            || die "write to $SUPER failed"
+    done
+    sync
+    log "metadata written (rollback copy: $TMP/rollback.bin)"
+}
+
+verify_copy() {   # $1 = slot, $2 = primary|backup; checks magic + checksums into $TMP/vm
+    vc_slot=$1
+    vc_kind=$2
+    vc_off=$(meta_off "$vc_slot" "$vc_kind")
+    dd if="$SUPER" of="$TMP/vh" bs=1 skip="$vc_off" count=512 2>/dev/null
+    [ "$(h32 "$TMP/vh" 0)" = "414c5030" ] || { log "slot $vc_slot $vc_kind: bad magic"; return 1; }
+    vc_hsz=$(u32 "$TMP/vh" 8); vc_tsz=$(u32 "$TMP/vh" 44)
+    [ "$vc_hsz" -gt 0 ] 2>/dev/null && [ "$((vc_hsz + vc_tsz))" -le "$MAX" ] || { log "slot $vc_slot $vc_kind: bad sizes"; return 1; }
+    dd if="$SUPER" of="$TMP/vm" bs=1 skip="$vc_off" count=$((vc_hsz + vc_tsz)) 2>/dev/null
+    if [ "$(hexstr "$TMP/vm" "$vc_hsz" "$vc_tsz")" != "$(od -An -tx1 -j 48 -N 32 "$TMP/vm" | tr -d ' \n')" ]; then
+        log "slot $vc_slot $vc_kind: tables checksum mismatch"; return 1
+    fi
+    vc_want=$(od -An -tx1 -j 12 -N 32 "$TMP/vm" | tr -d ' \n')
+    dd if=/dev/zero of="$TMP/vz" bs=1 count=32 2>/dev/null
+    dd if="$TMP/vz" of="$TMP/vm" bs=1 seek=12 count=32 conv=notrunc 2>/dev/null
+    if [ "$(dd if="$TMP/vm" bs=1 count="$vc_hsz" 2>/dev/null | sha256sum | cut -c1-64)" != "$vc_want" ]; then
+        log "slot $vc_slot $vc_kind: header checksum mismatch"; return 1
+    fi
+    return 0
+}
+
+check_slot_extents() {   # checks loaded slot $1 bounds and intra-slot overlaps
+    cs_slot=$1
+    cs_bad=0
+    load_slot "$cs_slot" || { log "slot $cs_slot: cannot read metadata"; return 1; }
+    : > "$TMP/all"
+    cs_i=0
+    while [ "$cs_i" -lt "$P_NUM" ]; do
+        cs_first=$(p_first "$cs_i"); cs_num=$(p_count "$cs_i")
+        cs_j=0
+        while [ "$cs_j" -lt "$cs_num" ]; do
+            cs_s=$(e_start $((cs_first + cs_j))); cs_l=$(e_sectors $((cs_first + cs_j)))
+            if [ "$cs_l" -ne 0 ]; then
+                if [ $((cs_s + cs_l)) -gt $((SUPER_BYTES / SECTOR)) ]; then
+                    log "slot $cs_slot: extent out of range in $(p_name "$cs_i")"
+                    cs_bad=1
+                fi
+                echo "$cs_s $((cs_s + cs_l)) $(p_name "$cs_i")" >> "$TMP/all"
+            fi
+            cs_j=$((cs_j + 1))
+        done
+        cs_i=$((cs_i + 1))
+    done
+    sort -n -k1,1 "$TMP/all" > "$TMP/all.sorted"
+    prev_end=0
+    while read -r cs_s cs_e cs_n; do
+        if [ "$cs_s" -lt "$prev_end" ]; then
+            log "slot $cs_slot: overlap: $cs_n starts at $cs_s, previous ends at $prev_end"
+            cs_bad=1
+        fi
+        [ "$cs_e" -gt "$prev_end" ] && prev_end=$cs_e
+    done < "$TMP/all.sorted"
+    return "$cs_bad"
+}
+
+validate() {   # re-reads both copies and checks sizes/overlaps
+    val_bad=0
+    for kind in primary backup; do
+        verify_copy "$SLOT_LOADED" "$kind" || val_bad=1
+    done
+    [ "$val_bad" -eq 0 ] || { log "validation FAILED - restoring rollback copy"; \
+        dd if="$TMP/rollback.bin" of="$SUPER" bs=4096 conv=notrunc 2>/dev/null; sync; exit 1; }
+    check_slot_extents "$SLOT_LOADED" || { log "validation FAILED - restoring rollback copy"; \
+        dd if="$TMP/rollback.bin" of="$SUPER" bs=4096 conv=notrunc 2>/dev/null; sync; exit 1; }
+    log "metadata re-read and validated (checksums, bounds, no overlaps)"
+}
+
+# ---------------------------------------------------------------- commands
+cmd_info() {
+    echo "super: $SUPER ($(mm $((SUPER_BYTES / SECTOR))) MiB), metadata slots: $SLOTS, active slot: $SLOT_IDX (single-slot)"
+    load_slot "$SLOT_IDX" || die "cannot read metadata slot $SLOT_IDX"
+    printf '%-18s %10s %8s  %s\n' PARTITION SIZE EXTENTS RANGES
+    ci_i=0
+    while [ "$ci_i" -lt "$P_NUM" ]; do
+        ci_first=$(p_first "$ci_i"); ci_num=$(p_count "$ci_i")
+        ci_total=0; ci_ranges=""
+        ci_j=0
+        while [ "$ci_j" -lt "$ci_num" ]; do
+            ci_total=$((ci_total + $(e_sectors $((ci_first + ci_j)))))
+            ci_ranges="$ci_ranges $(mm "$(e_start $((ci_first + ci_j)))")M+$(mm "$(e_sectors $((ci_first + ci_j)))")M"
+            ci_j=$((ci_j + 1))
+        done
+        printf '%-18s %8sMiB %8s  %s\n' "$(p_name "$ci_i")" "$(mm "$ci_total")" "$ci_num" "${ci_ranges:- (empty)}"
+        ci_i=$((ci_i + 1))
+    done
+    echo
+    printf '%-40s %10s %10s\n' GROUP MAX USED
+    ci_i=0
+    while [ "$ci_i" -lt "$G_NUM" ]; do
+        ci_used=$(used_group "$ci_i")
+        max_b=$(g_max "$ci_i")
+        if [ "$max_b" -eq 0 ]; then
+            max_lbl="unlimited"
+        else
+            max_lbl="$((max_b / 1048576))MiB"
+        fi
+        printf '%-40s %10s %8sMiB\n' "$(g_name "$ci_i")" "$max_lbl" "$(mm "$ci_used")"
+        ci_i=$((ci_i + 1))
+    done
+}
+
+cmd_free() {
+    cf_t=0
+    free_gaps > "$TMP/gaps"
+    while read -r cf_s cf_e; do
+        [ -z "${cf_s:-}" ] && continue
+        printf 'free: %8sMiB at %sMiB (sectors %s-%s)\n' "$(mm $((cf_e - cf_s)))" "$(mm "$cf_s")" "$cf_s" "$cf_e"
+        cf_t=$((cf_t + (cf_e - cf_s) / 2048))
+    done < "$TMP/gaps"
+    echo "total free: ${cf_t}MiB"
+}
+
+require_writable() {
+    load_slot "$SLOT_IDX" || die "cannot read metadata slot $SLOT_IDX"
+}
+
+_grow_sectors() {   # <part-index> <part-name> <cur-sectors> <add-sectors>
+    gs_i=$1; gs_name=$2; gs_cur=$3; gs_add=$4
+    [ "$gs_add" -gt 0 ] || die "$gs_name is already $(mm "$gs_cur") MiB; nothing to grow"
+    gs_add=$(( ((gs_add + 2047) / 2048) * 2048 ))   # round up to whole MiB
+
+    gs_grp=$(p_group "$gs_i"); gs_max_bytes=$(g_max "$gs_grp")
+    if [ "$gs_max_bytes" -gt 0 ]; then
+        gs_max_sectors=$((gs_max_bytes / SECTOR))
+        gs_used=$(used_group "$gs_grp")
+        [ $((gs_used + gs_add)) -le "$gs_max_sectors" ] || \
+            die "group $(g_name "$gs_grp") has only $(mm $((gs_max_sectors - gs_used))) MiB left"
+    fi
+
+    gs_gap=$(free_gaps | awk -v need="$gs_add" 'NF==2 { if ($2-$1 >= need) { print $1" "$2; exit } }')
+    [ -n "$gs_gap" ] || die "no free gap of $(mm "$gs_add") MiB left in super"
+
+    # Reload target metadata slot after collect_used/free_gaps scan.
+    load_slot "$SLOT_IDX" || die "cannot re-read metadata slot $SLOT_IDX after scanning free space"
+
+    gs_first=$(p_first "$gs_i"); gs_num=$(p_count "$gs_i")
+    set -- $gs_gap
+    gs_gstart=$1
+    gs_want=$((gs_cur + gs_add))
+    log "$gs_name: $(mm "$gs_cur") MiB -> $(mm "$gs_want") MiB (+$(mm "$gs_add") MiB at $(mm "$gs_gstart") MiB)"
+
+    : > "$TMP/new_ext"
+    gs_j=0
+    while [ "$gs_j" -lt "$gs_num" ]; do
+        echo "$(e_sectors $((gs_first + gs_j))) $(e_start $((gs_first + gs_j)))" >> "$TMP/new_ext"
+        gs_j=$((gs_j + 1))
+    done
+    echo "$gs_add $gs_gstart" >> "$TMP/new_ext"
+
+    rebuild "$gs_i" "$TMP/new_ext"
+    save_metadata
+    validate
+    echo
+    log "done. Remap dm device (partdmctl) or reboot recovery, then: lpmeta fs $gs_name"
+}
+
+part_cur_sectors() {   # <part-index> -> total sectors
+    pcs_first=$(p_first "$1"); pcs_num=$(p_count "$1"); pcs_cur=0; pcs_j=0
+    while [ "$pcs_j" -lt "$pcs_num" ]; do
+        pcs_cur=$((pcs_cur + $(e_sectors $((pcs_first + pcs_j)))))
+        pcs_j=$((pcs_j + 1))
+    done
+    echo "$pcs_cur"
+}
+
+cmd_grow() {   # <part> <MiB total size>
+    cg_name=$1; cg_want_mib=$2
+    require_writable
+    cg_i=$(find_part "$cg_name") || die "no partition '$cg_name' in metadata"
+    cg_name=$(p_name "$cg_i")
+    cg_cur=$(part_cur_sectors "$cg_i")
+    _grow_sectors "$cg_i" "$cg_name" "$cg_cur" $(( $(mi "$cg_want_mib") - cg_cur ))
+}
+
+cmd_grow_by() {   # <part> <add MiB>
+    cgb_name=$1; cgb_add_mib=$2
+    require_writable
+    [ "$cgb_add_mib" -gt 0 ] 2>/dev/null || die "invalid increment '$cgb_add_mib'"
+    cgb_i=$(find_part "$cgb_name") || die "no partition '$cgb_name' in metadata"
+    cgb_name=$(p_name "$cgb_i")
+    cgb_cur=$(part_cur_sectors "$cgb_i")
+    _grow_sectors "$cgb_i" "$cgb_name" "$cgb_cur" "$(mi "$cgb_add_mib")"
+}
+
+cmd_grow_max() {   # <part>: grow into largest free gap within group limit
+    cgm_name=$1
+    require_writable
+    cgm_i=$(find_part "$cgm_name") || die "no partition '$cgm_name' in metadata"
+    cgm_name=$(p_name "$cgm_i")
+    cgm_cur=$(part_cur_sectors "$cgm_i")
+    cgm_max_gap=$(free_gaps | awk 'NF==2 { g=$2-$1; if (g>m) m=g } END { print int(m) }')
+    load_slot "$SLOT_IDX" || die "cannot re-read metadata slot $SLOT_IDX"
+    [ "${cgm_max_gap:-0}" -ge 2048 ] || die "no free gap >= 1 MiB in super (free space too fragmented or empty)"
+    cgm_add=$(( (cgm_max_gap / 2048) * 2048 ))
+    cgm_grp=$(p_group "$cgm_i"); cgm_max_bytes=$(g_max "$cgm_grp")
+    if [ "$cgm_max_bytes" -gt 0 ]; then
+        cgm_max_sectors=$((cgm_max_bytes / SECTOR))
+        cgm_used=$(used_group "$cgm_grp")
+        cgm_avail=$(( ((cgm_max_sectors - cgm_used) / 2048) * 2048 ))
+        [ "$cgm_avail" -lt "$cgm_add" ] && cgm_add=$cgm_avail
+    fi
+    [ "$cgm_add" -ge 2048 ] || die "group $(g_name "$cgm_grp") is full"
+    _grow_sectors "$cgm_i" "$cgm_name" "$cgm_cur" "$cgm_add"
+}
+
+cmd_shrink() {   # <part> <MiB total size>
+    cs_name=$1; cs_want_mib=$2
+    require_writable
+    cs_i=$(find_part "$cs_name") || die "no partition '$cs_name' in metadata"
+    cs_name=$(p_name "$cs_i")
+
+    cs_first=$(p_first "$cs_i"); cs_num=$(p_count "$cs_i")
+    cs_cur=$(part_cur_sectors "$cs_i")
+    cs_want=$(mi "$cs_want_mib")
+    [ "$cs_want" -lt "$cs_cur" ] || die "$cs_name is $(mm "$cs_cur") MiB, not larger than $cs_want_mib MiB"
+    [ "$cs_want" -ge 2048 ] || die "refusing to shrink below 1 MiB"
+
+    cs_dev="/dev/block/mapper/$cs_name"
+    if [ -e "$cs_dev" ]; then
+        cs_fsb=$(fs_size_bytes "$cs_dev")
+        if [ "$cs_fsb" -gt 0 ]; then
+            cs_fs_sectors=$(( (cs_fsb + SECTOR - 1) / SECTOR ))
+            [ "$cs_want" -ge "$cs_fs_sectors" ] || \
+                die "$cs_name filesystem is $(( (cs_fsb + 1048575) / 1048576 )) MiB; cannot shrink metadata to $cs_want_mib MiB (shrink the filesystem first)"
+        fi
+    fi
+
+    log "$cs_name: $(mm "$cs_cur") MiB -> $(mm "$cs_want") MiB"
+    : > "$TMP/new_ext"
+    cs_left=$cs_want
+    cs_j=0
+    while [ "$cs_j" -lt "$cs_num" ] && [ "$cs_left" -gt 0 ]; do
+        cs_l=$(e_sectors $((cs_first + cs_j))); cs_s=$(e_start $((cs_first + cs_j)))
+        cs_take=$((cs_l < cs_left ? cs_l : cs_left))
+        echo "$cs_take $cs_s" >> "$TMP/new_ext"
+        cs_left=$((cs_left - cs_take))
+        cs_j=$((cs_j + 1))
+    done
+
+    rebuild "$cs_i" "$TMP/new_ext"
+    save_metadata
+    validate
+    echo
+    log "done. Run 'lpmeta fs $cs_name' after remapping/reboot if the filesystem should shrink too."
+}
+
+cmd_delete() {   # <part>: free its space
+    cd_name=$1
+    require_writable
+    cd_i=$(find_part "$cd_name") || die "no partition '$cd_name' in metadata"
+    cd_name=$(p_name "$cd_i")
+    : > "$TMP/new_ext"
+    rebuild "$cd_i" "$TMP/new_ext"
+    save_metadata
+    validate
+    log "$cd_name now has no extents; its space is free for grow"
+}
+
+cmd_fs() {   # <part>
+    cfs_name=$1
+    require_writable
+    cfs_i=$(find_part "$cfs_name") || die "no partition '$cfs_name' in metadata"
+    cfs_name=$(p_name "$cfs_i")
+    cfs_dev="/dev/block/mapper/$cfs_name"
+    [ -e "$cfs_dev" ] || die "$cfs_dev is missing (map device via partdmctl or reboot recovery)"
+    cfs_cur=$(part_cur_sectors "$cfs_i")
+    cfs_dev_bytes=$(blockdev --getsize64 "$cfs_dev" 2>/dev/null || echo 0)
+    cfs_dev_mib=$(mm $((cfs_dev_bytes / SECTOR)))
+    log "$cfs_name: metadata $(mm "$cfs_cur") MiB, dm device ${cfs_dev_mib} MiB"
+    [ "$cfs_dev_mib" -ge "$(mm "$cfs_cur")" ] || \
+        die "dm device is smaller than the metadata says - remap or reboot recovery first"
+    unmount_dev "$cfs_dev"
+    e2fsck -f -y "$cfs_dev" || true
+    resize2fs "$cfs_dev" || die "resize2fs failed"
+    log "filesystem on $cfs_dev resized"
+}
+
+cmd_dm_args() {   # <part>: print "<super>:<start>:<sectors>" per linear extent
+    cda_name=$1
+    require_writable
+    cda_i=$(find_part "$cda_name") || die "no partition '$cda_name' in slot $SLOT_IDX"
+    cda_first=$(p_first "$cda_i"); cda_num=$(p_count "$cda_i")
+    [ "$cda_num" -gt 0 ] || die "$(p_name "$cda_i") has 0 extents in slot $SLOT_IDX"
+    cda_j=0
+    while [ "$cda_j" -lt "$cda_num" ]; do
+        [ "$(e_type $((cda_first + cda_j)))" = 0 ] || die "non-linear extent in $(p_name "$cda_i")"
+        printf '%s:%s:%s\n' "$SUPER" "$(e_start $((cda_first + cda_j)))" "$(e_sectors $((cda_first + cda_j)))"
+        cda_j=$((cda_j + 1))
+    done
+}
+
+cmd_check() {
+    cc_bad=0
+    cc_p_ok=0; cc_b_ok=0
+    verify_copy "$SLOT_IDX" primary 2>/dev/null && cc_p_ok=1 || log "slot $SLOT_IDX primary: CORRUPT"
+    verify_copy "$SLOT_IDX" backup 2>/dev/null && cc_b_ok=1 || log "slot $SLOT_IDX backup: CORRUPT"
+    if [ "$cc_p_ok" -eq 1 ] && [ "$cc_b_ok" -eq 1 ]; then
+        check_slot_extents "$SLOT_IDX" && log "slot $SLOT_IDX: primary+backup checksums & extents OK" || cc_bad=1
+    else
+        cc_bad=1
+        { [ "$cc_p_ok" -eq 1 ] || [ "$cc_b_ok" -eq 1 ]; } && check_slot_extents "$SLOT_IDX" || true
+    fi
+    return "$cc_bad"
+}
+
+cmd_repair_meta() {
+    crm_p_ok=0; crm_b_ok=0; crm_src=""; crm_dst=""
+    verify_copy "$SLOT_IDX" primary 2>/dev/null && crm_p_ok=1
+    verify_copy "$SLOT_IDX" backup 2>/dev/null && crm_b_ok=1
+    if [ "$crm_p_ok" -eq 1 ] && [ "$crm_b_ok" -eq 1 ]; then
+        log "slot $SLOT_IDX: both primary and backup are healthy"
+        return 0
+    elif [ "$crm_p_ok" -eq 1 ] && [ "$crm_b_ok" -eq 0 ]; then
+        crm_src=primary; crm_dst=backup
+    elif [ "$crm_p_ok" -eq 0 ] && [ "$crm_b_ok" -eq 1 ]; then
+        crm_src=backup; crm_dst=primary
+    else
+        die "slot $SLOT_IDX: BOTH primary and backup metadata are corrupt; cannot auto-restore"
+    fi
+    load_slot_kind "$SLOT_IDX" "$crm_src" || die "slot $SLOT_IDX: failed loading $crm_src"
+    dd if="$META" of="$SUPER" bs=1 seek="$(meta_off "$SLOT_IDX" "$crm_dst")" conv=notrunc 2>/dev/null \
+        || die "write to $SUPER failed"
+    sync
+    verify_copy "$SLOT_IDX" "$crm_dst" || die "slot $SLOT_IDX: verification failed after restoring $crm_dst"
+    log "slot $SLOT_IDX: restored corrupt $crm_dst metadata from healthy $crm_src"
+    return 0
+}
+
+cmd_groups() {
+    load_slot "$SLOT_IDX" || die "cannot read metadata slot $SLOT_IDX"
+    printf '%-40s %10s %10s %10s\n' GROUP MAX USED FREE
+    cgp_i=0
+    while [ "$cgp_i" -lt "$G_NUM" ]; do
+        cgp_used=$(used_group "$cgp_i")
+        cgp_max_b=$(g_max "$cgp_i")
+        if [ "$cgp_max_b" -eq 0 ]; then
+            cgp_max_lbl="unlimited"; cgp_free_lbl="-"
+        else
+            cgp_max_lbl="$((cgp_max_b / 1048576))MiB"
+            cgp_free_sec=$((cgp_max_b / SECTOR - cgp_used))
+            [ "$cgp_free_sec" -lt 0 ] && cgp_free_sec=0
+            cgp_free_lbl="$(mm "$cgp_free_sec")MiB"
+        fi
+        printf '%-40s %10s %8sMiB %9s\n' "$(g_name "$cgp_i")" "$cgp_max_lbl" "$(mm "$cgp_used")" "$cgp_free_lbl"
+        cgp_i=$((cgp_i + 1))
+    done
+}
+
+cmd_list() {
+    cl_f="${1:-}"
+    load_slot "$SLOT_IDX" || die "cannot read metadata slot $SLOT_IDX"
+    cl_i=0
+    while [ "$cl_i" -lt "$P_NUM" ]; do
+        cl_n=$(p_name "$cl_i")
+        if [ -n "$cl_f" ]; then
+            case "$cl_n" in *"$cl_f"*) ;; *) cl_i=$((cl_i + 1)); continue ;; esac
+        fi
+        cl_first=$(p_first "$cl_i"); cl_num=$(p_count "$cl_i"); cl_total=0; cl_ranges=""
+        cl_j=0
+        while [ "$cl_j" -lt "$cl_num" ]; do
+            cl_total=$((cl_total + $(e_sectors $((cl_first + cl_j)))))
+            cl_ranges="$cl_ranges $(mm "$(e_start $((cl_first + cl_j)))")M+$(mm "$(e_sectors $((cl_first + cl_j)))")M"
+            cl_j=$((cl_j + 1))
+        done
+        printf '%-18s %8sMiB %s extents:%s\n' "$cl_n" "$(mm "$cl_total")" "$cl_num" "${cl_ranges:- none}"
+        cl_i=$((cl_i + 1))
+    done
+}
+
+cmd_size() {
+    require_writable
+    csz_i=$(find_part "$1") || die "no partition '$1' in slot $SLOT_IDX"
+    echo "$(mm "$(part_cur_sectors "$csz_i")")"
+}
+
+cmd_cow_list() {
+    load_slot "$SLOT_IDX" || die "cannot read metadata slot $SLOT_IDX"
+    ccl_found=0; ccl_i=0
+    while [ "$ccl_i" -lt "$P_NUM" ]; do
+        ccl_n=$(p_name "$ccl_i")
+        case "$ccl_n" in
+            *"-cow") printf 'cow-remnant %s\n' "$ccl_n"; ccl_found=1 ;;
+        esac
+        ccl_i=$((ccl_i + 1))
+    done
+    [ "$ccl_found" = 1 ] || echo "no *-cow partitions in slot $SLOT_IDX"
+}
+
+usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+
+[ $# -ge 1 ] || usage
+cmd=$1; shift
+case "$cmd" in
+    --version|-V) echo "lpmeta 1.2 (RMX3388)"; exit 0 ;;
+    info)        cmd_info ;;
+    free)        cmd_free ;;
+    grow)        [ $# -eq 2 ] || usage; cmd_grow "$1" "$2" ;;
+    grow-by)     [ $# -eq 2 ] || usage; cmd_grow_by "$1" "$2" ;;
+    grow-max)    [ $# -eq 1 ] || usage; cmd_grow_max "$1" ;;
+    shrink)      [ $# -eq 2 ] || usage; cmd_shrink "$1" "$2" ;;
+    delete)      [ $# -eq 1 ] || usage; cmd_delete "$1" ;;
+    fs)          [ $# -eq 1 ] || usage; cmd_fs "$1" ;;
+    dm-args)     [ $# -eq 1 ] || usage; cmd_dm_args "$1" ;;
+    check)       cmd_check ;;
+    groups)      cmd_groups ;;
+    list)        cmd_list "${1:-}" ;;
+    size)        [ $# -eq 1 ] || usage; cmd_size "$1" ;;
+    cow-list)    cmd_cow_list ;;
+    repair-meta) cmd_repair_meta ;;
+    *)           usage ;;
+esac

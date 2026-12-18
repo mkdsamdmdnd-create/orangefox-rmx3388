@@ -1,0 +1,42 @@
+# OrangeFox / TWRP recovery.fstab for Realme 9 5G (RMX3388 / oppo6833, MT6833)
+# Pure single-slot dynamic partitions (slot-count: 0, dedicated recovery partition).
+# Logical partition list verified from dumps/telemetry/lpdump.txt.
+#
+# NOTE (Milestone 1): Userdata FBE/metadata encryption flags are intentionally omitted
+# so first boot does not hang on keymaster/gatekeeper/TEE. After Milestone 1 boots cleanly,
+# restore the verified stock RMX3388 encryption flags documented in docs/device_analysis.md:
+#   fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,keydirectory=/metadata/vold/metadata_encryption,fsverity
+
+# Logical partitions inside single-slot super (group: main)
+/system           ext4     system                                flags=display="System";logical
+/vendor           ext4     vendor                                flags=display="Vendor";logical
+/product          ext4     product                               flags=display="Product";logical
+/odm              ext4     odm                                   flags=display="ODM";logical
+/my_product       ext4     my_product                            flags=display="My Product";logical
+/my_engineering   ext4     my_engineering                        flags=display="My Engineering";logical
+/my_heytap        ext4     my_heytap                             flags=display="My Heytap";logical
+/my_stock         ext4     my_stock                              flags=display="My Stock";logical
+/my_region        ext4     my_region                             flags=display="My Region";logical
+/my_carrier       ext4     my_carrier                            flags=display="My Carrier";logical
+/my_preload       ext4     my_preload                            flags=display="My Preload";logical
+/my_company       ext4     my_company                            flags=display="My Company";logical
+/my_manifest      ext4     my_manifest                           flags=display="My Manifest";logical
+
+# Data / Cache / Metadata
+/data             f2fs     /dev/block/by-name/userdata           flags=display="Data";wipeingui
+/cache            ext4     /dev/block/by-name/cache              flags=display="Cache";wipeingui;wipeduringfactoryreset
+/metadata         ext4     /dev/block/by-name/metadata           flags=display="Metadata";backup=1;wipeingui;wipeduringfactoryreset
+
+# Physical flashable / backupable partitions (non-A/B single-slot)
+/boot             emmc     /dev/block/by-name/boot               flags=display="Boot";backup=1;flashimg=1
+/recovery         emmc     /dev/block/by-name/recovery           flags=display="Recovery";backup=1;flashimg=1
+/dtbo             emmc     /dev/block/by-name/dtbo               flags=display="DTBO";backup=1;flashimg=1
+/vbmeta           emmc     /dev/block/by-name/vbmeta             flags=display="VBMeta";backup=1;flashimg=1
+/vbmeta_system    emmc     /dev/block/by-name/vbmeta_system      flags=display="VBMeta System";backup=1;flashimg=1
+/vbmeta_vendor    emmc     /dev/block/by-name/vbmeta_vendor      flags=display="VBMeta Vendor";backup=1;flashimg=1
+/misc             emmc     /dev/block/by-name/misc               flags=display="Misc"
+/para             emmc     /dev/block/by-name/para               flags=display="Para"
+
+# Removable storage
+/external_sd      auto     /dev/block/mmcblk1p1  /dev/block/mmcblk1  flags=display="MicroSD";storage;wipeingui;removable
+/usb-otg          auto     /dev/block/sda1       /dev/block/sda      flags=display="USB-OTG";storage;wipeingui;removable

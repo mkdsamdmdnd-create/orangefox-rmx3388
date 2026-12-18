@@ -1,0 +1,122 @@
+# Realme 9 5G (`RMX3388`) — Device & Stock Image Analysis
+
+> **Sanitized reference document.** Contains zero serial numbers, IMEIs, MAC addresses, or secrets. Derived strictly from the stock partition dumps in `dumps/` and live root ADB telemetry in `dumps/telemetry/`.
+
+## 1. Device Identity & Platform
+- **Commercial Model:** Realme 9 5G (`RMX3388`)
+- **Codename / Device:** `RE54F3L1`
+- **Board / Bootloader Product:** `oppo6833` / `RM6833`
+- **Project / Hardware ID:** `21747` (`ro.boot.prjname=21747`, `ro.boot.dtbo_idx=3`)
+- **Required OTA Assert:** `RMX3388,RE54F3L1,oppo6833`
+- **SoC:** MediaTek Dimensity 810 (`MT6833` / `mt6833`, `arm64-v8a` + `armeabi-v7a`)
+- **Storage:** UFS 2.1 (`logical-block-size: 0x1000` / 4096 bytes, `bootdevice -> 11270000.ufshci`)
+- **Stock OS:** Android 11 (Realme UI 2.0 / `V11.1`, `RMX3388_11_A.05`, SDK 30, VNDK 30, `first_api_level=30`)
+- **Slot Architecture:** Pure **single-slot (non-A/B)** (`slot-count: 0`, dedicated `recovery` partition, `BOARD_USES_RECOVERY_AS_BOOT` is **not** used)
+- **Bootloader & Verified Boot:**
+  - Bootloader unlocked (`ro.boot.flash.locked=0`, `ro.boot.verifiedbootstate=orange`)
+  - Preloader `SBC enabled: True`
+  - `lk` already patched and wrapped-signed (`lk-patched2-signed.bin`) with fastboot enabled, Orange State bypassed, `dm-verity` warning bypassed
+
+## 2. Boot / Recovery / Vendor Boot / DTBO Header Analysis
+Inspected from `dumps/recovery.img`, `dumps/boot.img`, `dumps/vendor_boot.img`, and `dumps/dtbo.img`:
+
+| Field | `dumps/recovery.img` | `dumps/boot.img` |
+|---|---|---|
+| Partition size | `134,217,728` bytes (`0x08000000`, 128 MiB) | `33,554,432` bytes (`0x02000000`, 32 MiB) |
+| Header magic / version | `ANDROID!` / v2 (`header_size = 1660`) | `ANDROID!` / v2 (`header_size = 1660`) |
+| Page size | `2048` bytes | `2048` bytes |
+| Base (`BOARD_KERNEL_BASE`) | `0x40000000` | `0x40000000` |
+| Kernel load addr / offset | `0x40080000` (`0x00080000`) | `0x40080000` (`0x00080000`) |
+| Ramdisk load addr / offset | `0x51100000` (`0x11100000`) | `0x51100000` (`0x11100000`) |
+| Second load addr / size | `0x00000000` / `0` bytes | `0x00000000` / `0` bytes |
+| Tags load addr / offset | `0x47c80000` (`0x07c80000`) | `0x47c80000` (`0x07c80000`) |
+| DTB load addr / offset | `0x47c80000` (`0x07c80000`) | `0x47c80000` (`0x07c80000`) |
+| Kernel size (`Image.gz`) | `11,738,514` bytes | `11,738,514` bytes (byte-identical) |
+| Kernel SHA-256 | `7b3dba24196eecbef4f052b8c2c716764278002e831250f0df4f139bae9544ed` | identical |
+| Ramdisk size (gzip cpio) | `30,811,851` bytes (`78,926,080` cpio) | `1,020,399` bytes |
+| `recovery_dtbo` size / offset | `679,654` bytes / `0x2895000` | `0` / `0x0` |
+| DTB size | `141,239` bytes | `141,239` bytes (byte-identical) |
+| DTB SHA-256 | `58535431a4580ccb03818bfa2210955d3d6cda170a21e4ed7be732c3e4843511` | identical |
+| OS version / Patch level | `11.0.0` / `2022-05` (`0x16000165`) | `11.0.0` / `2022-05` (`0x16000165`) |
+| Kernel cmdline | `bootopt=64S3,32N2,64N2 buildvariant=user` | `bootopt=64S3,32N2,64N2 buildvariant=user` |
+| AVB footer (`AVBf`) | `orig_sz=43,374,592 (0x295d800)`, `vb_off=0x295e000`, `vb_sz=1792`, `alg=1` | `orig_sz=12,904,448 (0xc4e800)`, `vb_off=0xc4f000`, `vb_sz=1664`, `alg=1` |
+
+- **Cross-check with `dumps/dtbo.img`:** `dtbo.img` is `8,388,608` bytes (`0x00800000`), DTBO header magic `0xd7b7ab1e`, `total_size = 679,654`, 7 entries (`id=0..6`). The first `679,654` bytes of `dumps/dtbo.img` are byte-identical to `recovery_dtbo` inside `dumps/recovery.img` (SHA-256 `621b9a7c5e20af7d9d0a3d26465c2835eed0574138060ed9cc7661004da597ed`).
+- **Cross-check with `dumps/vendor_boot.img`:** `67,108,864` bytes (`0x04000000`), **100% zero-filled** (`0` non-zero bytes). Android 11 header v2 on MT6833 does not use `vendor_boot`.
+- **Kernel build string:** `Linux version 4.14.186+ (nobody@android-build) (Android (6443078 based on r383902) clang version 11.0.1)`
+
+## 3. AVB / `vbmeta` Partition Flags
+Inspected from live root `dd` pulls (`8,388,608` bytes each, `AVB0` v1.0.0, `alg=1` `SHA256_RSA2048`, `avbtool 1.1.0`):
+
+| Partition | `flags` (offset `120`) | Decoded State | Descriptors Present |
+|---|---|---|---|
+| `vbmeta` | `3` (`0x03`) | `HASHTREE_DISABLED \| VERIFICATION_DISABLED` | Chain partitions (`rb_idx` 2, 3, 4), `dtbo` hash (`683,360` bytes), build props |
+| `vbmeta_system` | `0` (`0x00`) | Flags clear (bypassed via root `vbmeta` `flags=3`) | Hashtrees (`system`, `product`), build props |
+| `vbmeta_vendor` | `0` (`0x00`) | Flags clear (bypassed via root `vbmeta` `flags=3`) | Hashtree (`vendor`), build props |
+
+## 4. Dynamic Partition (`super`) Layout (`dumps/telemetry/lpdump.txt`)
+- **Physical `super` partition:** `/dev/block/by-name/super` -> `/dev/block/sdc50`, `10,737,418,240` bytes (`0x280000000` / 10 GiB), first sector `2048`
+- **liblp metadata:** Version `10.0`, Metadata size `1276` bytes, max size `65536` bytes, metadata slot count `2` (liblp header field; **all logical partitions are un-suffixed single-slot**)
+- **Group:** `main` (Maximum size: `10,735,321,088` bytes) and `default` (`0` bytes)
+
+| Logical Partition | Group | Sector Range (`super`) | Sectors (512B) | Size (Bytes) |
+|---|---|---|---|---|
+| `system` | `main` | `2048 .. 4170736` | `4,168,688` | `2,134,368,256` (~2035.5 MiB) |
+| `vendor` | `main` | `4170752 .. 5161504` | `990,752` | `507,265,024` (~483.8 MiB) |
+| `product` | `main` | `5161728 .. 5165928` | `4,200` | `2,150,400` (~2.05 MiB) |
+| `odm` | `main` | `5166080 .. 7005232` | `1,839,152` | `941,645,824` (~898.0 MiB) |
+| `my_product` | `main` | `7005440 .. 7050528` | `45,088` | `23,085,056` (~22.0 MiB) |
+| `my_engineering` | `main` | `7050752 .. 7051432` | `680` | `348,160` (~0.33 MiB) |
+| `my_heytap` | `main` | `7051520 .. 9347640` | `2,296,120` | `1,175,613,440` (~1121.2 MiB) |
+| `my_stock` | `main` | `9347840 .. 11429000` | `2,081,160` | `1,065,553,920` (~1016.2 MiB) |
+| `my_region` | `main` | `11429120 .. 13378320` | `1,949,200` | `997,990,400` (~951.8 MiB) |
+| `my_carrier` | `main` | `13378560 .. 13379240` | `680` | `348,160` (~0.33 MiB) |
+| `my_preload` | `main` | `13379328 .. 14676488` | `1,297,160` | `664,145,920` (~633.4 MiB) |
+| `my_company` | `main` | `14676736 .. 14677416` | `680` | `348,160` (~0.33 MiB) |
+| `my_manifest` | `main` | `14677504 .. 14679544` | `2,040` | `1,044,480` (~1.00 MiB) |
+
+Total allocated: `14,677,368` sectors (~`6.999 GiB` out of `10 GiB`; ~`3.0 GiB` unallocated free space in `super`).
+
+## 5. Display, Backlight, Touchscreen & Kernel Modules
+- **Display Resolution & Density:** `1080x2400` IPS LCD, `ro.sf.lcd_density=480` (`persist.oppo.drag.displaymetrics=1080,2400`)
+- **Punch-hole Geometry (Stock Props):** `ro.oppo.screenhole.positon=72,39:138,105:9`, `ro.oplus.screenhole.border=16`, `ro.oplus.lcd.display.screen.underlightsensor.region=656,2,692,38`
+  - Milestone 1 initial OrangeFox UI estimates: `OF_STATUS_H=100`, `OF_STATUS_INDENT_LEFT=110`, `OF_STATUS_INDENT_RIGHT=48` (to fine-tune after first boot).
+- **Backlight Sysfs (`dumps/telemetry/backlight.txt`):**
+  - Path: `/sys/class/leds/lcd-backlight/brightness` (device `../../../disp_leds`)
+  - `max_brightness`: `4095`
+  - BoardConfig settings: `TW_BRIGHTNESS_PATH := /sys/class/leds/lcd-backlight/brightness`, `TW_MAX_BRIGHTNESS := 4095`, `TW_DEFAULT_BRIGHTNESS := 2048`
+- **Touchscreen & Input (`dumps/telemetry/input_devices.txt`, DTBO idx 3):**
+  - `event0`: `ACCDET` (`/devices/virtual/input/input0`)
+  - `event1`: `mtk-kpd` (`/devices/platform/10010000.kp/input/input1`)
+  - `event2`: `touchpanel` (`/devices/virtual/input/input2`, `PROP=2` `INPUT_PROP_DIRECT`, `EV=b`, `ABS=665800000000000`)
+  - `event3`: `touchpanel_kpd` (`/devices/virtual/input/input3`)
+  - `event4`: `uinput-fpc` (`/devices/virtual/input/input4`)
+  - DTBO entry 3 (`ro.boot.dtbo_idx=3`) defines `oppo,tp_noflash` (`HNF_NT36672C` / `NF_ILI7807S` / `oppo20609,tianma,nt36672c,cphy,vdo` / `oppo20609,tianma,ili7807s,cphy,vdo`, plus `goodix,gt9886` / `goodix,gt9896s` nodes). Touch drivers (`oplus_touchpanel` framework) are **built directly into the kernel**.
+- **Kernel Modules in Stock `recovery.img`:**
+  - `/vendor/lib/modules/`: `wmt_drv.ko`, `bt_drv.ko`, `wlan_drv_gen4m.ko`, `wmt_chrdev_wifi.ko` (connectivity only).
+  - **Zero** display or touchscreen `.ko` modules exist in `recovery.img` or `vendor_boot.img`, so `TW_LOAD_VENDOR_MODULES` is **not** required for Milestone 1.
+- **USB Gadget Controller:** `sys.usb.controller=musb-hdrc`, `sys.usb.configfs=1`, `sys.usb.ffs.ready=1`.
+
+## 6. Stock `fstab` & FBE Encryption Details (Saved for Milestone 2 / Post-Boot FBE Pass)
+From `dumps/telemetry/fstab_dump.txt` and stock `recovery.img` `system/etc/recovery.fstab`:
+- **`/userdata` (`/data`):**
+  - Block device: `/dev/block/by-name/userdata` (`/dev/block/sdc52`), mapped via `/dev/block/mapper/userdata -> /dev/block/dm-13` when unlocked in Android.
+  - Filesystem: `f2fs`
+  - Mount options: `noatime,nosuid,nodev,discard,noflush_merge,fsync_mode=nobarrier,reserve_root=134217,resgid=1065,inlinecrypt`
+  - `fs_mgr` & encryption flags: `wait,check,formattable,quota,reservedsize=128m,latemount,resize,checkpoint=fs,fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,keydirectory=/metadata/vold/metadata_encryption,fsverity`
+- **`/metadata`:** `/dev/block/by-name/metadata` (`/dev/block/sdc15`), `ext4`, `noatime,nosuid,nodev,discard`, `wait,check,formattable,first_stage_mount`
+- **`/cache`:** `/dev/block/by-name/cache` (`/dev/block/sdc51`), `ext4`, `noatime,nosuid,nodev,noauto_da_alloc,discard`, `wait,check,formattable`
+- **Stock TEE / Keymaster / Gatekeeper stack found in `recovery.img`:**
+  - Trustonic Kinibi TEE (`ro.vendor.mtk_trustonic_tee_support=1`): `/vendor/bin/mcDriverDaemon`, `/mnt/vendor/persist/mcRegistry` + `/vendor/app/mcRegistry/*.drbin/*.tlbin/*.tabin`
+  - `/system/bin/android.hardware.keymaster@4.0-service.trustonic`
+  - `/vendor/bin/hw/android.hardware.gatekeeper@1.0-service` (`gatekeeper.oppo6833.so`, `libMcGatekeeper.so`)
+  - `/system/bin/hw/vendor.oplus.hardware.cryptoeng@1.0-service`
+- **Milestone 1 Strategy:** Omit FBE flags (`fileencryption=...`, `keydirectory=...`) and TEE daemons during Milestone 1 so OrangeFox boots cleanly into UI/ADB/MTP/super without blocking on `wait_for_keymaster` / Trustonic TEE. Re-enable FBE in a dedicated follow-up pass once Milestone 1 boots.
+
+## 7. Borrowed Static Binary Linking Audit (from `/home/ayanokoji/terp`)
+Verified via `file` and `readelf -d`:
+- `partdmctl` (copied from `terp/work/dmctl`): `ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, no section header` — **0 shared library dependencies (`There is no dynamic section`)**.
+- `dmremove` (copied from `terp/work/dmremove`): `ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, no section header` — **0 shared library dependencies**.
+- `flash_folder` (copied from `terp/work/flash_folder`): `ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, no section header` — **0 shared library dependencies**.
+- `7zz` (copied from `terp/device/xiaomi/camellia/prebuilt/7zz`): `ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, for GNU/Linux 3.7.0, stripped` — **0 shared library dependencies**.
+- Additionally, C sources (`dmctl.c`, `dmremove.c`, `flash_folder.c`) and freestanding build scripts (`work/src/build_dmremove.py`, `work/src/build_payload_tool.py`) are retained for CI compile-checking and optional Soong builds (`Android.bp`).
