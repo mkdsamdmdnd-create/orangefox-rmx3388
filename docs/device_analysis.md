@@ -120,3 +120,30 @@ Verified via `file` and `readelf -d`:
 - `flash_folder` (copied from `terp/work/flash_folder`): `ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, no section header` — **0 shared library dependencies**.
 - `7zz` (copied from `terp/device/xiaomi/camellia/prebuilt/7zz`): `ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, for GNU/Linux 3.7.0, stripped` — **0 shared library dependencies**.
 - Additionally, C sources (`dmctl.c`, `dmremove.c`, `flash_folder.c`) and freestanding build scripts (`work/src/build_dmremove.py`, `work/src/build_payload_tool.py`) are retained for CI compile-checking and optional Soong builds (`Android.bp`).
+
+## 8. Recovery Hardware Fixes (Replaced Panel, MTP, Read-Only Partitions)
+
+### 8.1 Replaced display panel and touch (`ILI7807S` Tianma)
+- The replacement panel is a **Tianma ILI7807S No-Flash TDDI** panel. Live `/proc/devinfo/tp` reports:
+  - `Device version: RA627_TM_ILIA1`
+  - `Device manufacture: TIANMA`
+  - `Device fw_path: tp/20609/FW_NF_ILI7807S_TIANMA.bin`
+- The built-in kernel touch driver already probes the panel, loads the ILITEK firmware (`Firmware version = 104.0.161.0`, `RA627_TM_ILIA1`, `Panel info: width = 1080, height = 2400`, `Transfer touch coordinate = ON`), and creates `/dev/input/event2` (`touchpanel`).
+- **Root cause of dead touch in recovery:** the MT6833 4.14 driver leaves the touch IRQ disabled after OrangeFox's boot screen-blank/unblank cycle. `/proc/touchpanel/irq_depth` reports `depth:1, state:1` on a clean boot (where `state` is the IRQ GPIO level, not power state). With depth > 0 the touch IRQ never fires (`/proc/interrupts` count stays 0).
+- **Verified live fix:** writing `1` to `/proc/touchpanel/irq_depth` decrements the IRQ disable depth; at `depth:0`, `getevent -lt /dev/input/event2` receives normal `ABS_MT_POSITION_X/Y`, `BTN_TOUCH` and `SYN_REPORT` events while tapping.
+- **Implemented fix:** `/system/bin/ofox_touchfix.sh` run as a root recovery service (`ofox_touchfix`, started on `post-fs`). While `/sys/class/leds/lcd-backlight/brightness` is > 0, it reads the current depth from `/proc/touchpanel/irq_depth` and writes `1` once per pending disable. This fixes both the boot blank/unblank imbalance and screen-off/wake cycles. Live verification after flashing: kernel log shows `[TP]touchpanel: proc_irq_status_write 1, enable ts->irq=50`, and `depth:1` returns only when the backlight drops to `0` on screen sleep.
+- Stock `tp/20609/` and `tp/21625/` firmware exist on the vendor partition (`/tmp/v/firmware/tp/...`); the driver already loads the correct firmware in recovery, so no extra firmware blob is bundled in the ramdisk.
+
+### 8.2 MTP (`/dev/mtp_usb` ENOENT and double-open `-EBUSY`)
+- Live telemetry showed `E:[MTP] could not open MTP driver, errno: 2` because `/dev/mtp_usb` did not exist.
+- `libtwrpmtp-ffs.so` opens `/dev/mtp_usb` for kernel MTP (or `/dev/usb-ffs/mtp/ep0` for FunctionFS). The MT6833 kernel registers the MTP function and creates `/dev/mtp_usb` as soon as `/config/usb_gadget/g1/functions/mtp.gs0` is created in configfs (verified live: `mkdir .../functions/mtp.gs0` creates `/dev/mtp_usb`).
+- After creating `/dev/mtp_usb`, live recovery still logged `I:[MTP] created new mtpserver object` / `E:[MTP] Failed to start usb driver!`. Root cause: `bootable/recovery/mtp/ffs/` opens `/dev/mtp_usb` twice (`twmtp_MtpServer::start()` keeps a write-only handle, then `MtpDevHandle::start()` reopens it read-write). The exclusive device node returns `-EBUSY` on the second open.
+- **Implemented fixes:**
+  - `init.recovery.usb.rc` creates `functions/mtp.gs0` with `os_desc/interface.MTP/compatible_id = "MTP"`, sets `os_desc/use = 1`, `b_vendor_code = 0x1`, `qw_sign = "MSFT100"`, and symlinks `os_desc/b.1 -> configs/b.1` in `on fs`. The `sys.usb.config=mtp,adb` handler binds `mtp.gs0` to `f1` and `ffs.adb` to `f2` with VID/PID `0x18d1:0x4ee2`, and sets `sys.usb.ffs.mtp.ready 1`; the `mtp`-only handler binds `mtp.gs0` with `0x18d1:0x4ee1` and sets the same property. `adb` / `sideload` still bind `ffs.adb` only (`0x18d1:0xd001`), keeping ADB-first behavior.
+  - `patches/bootable_recovery/0003-fix-mtp-dev-handle.patch` (adapted from the read-only `terp` reference) releases the stale handle before reopening `/dev/mtp_usb`, drops the retry fallback in `MtpServer.cpp`, and opens the MTP device read-write in `twmtp_MtpServer::start()`. The CI `build-orangefox` job applies this patch to `bootable/recovery` after sync.
+- The device tree now also carries the verified `system/etc/init/hw/init.rc` (`sys.usb.configfs=1`, recovery `adbd` context) and `prop.default` (`persist.sys.usb.config=adb`) overrides inside `recovery/root/`, so CI builds match the live-verified image.
+
+### 8.3 Logical partition mount errors (`/vendor`, `/odm`)
+- Live mounts show all dynamic partitions are `ext4` (`/dev/block/dm-0..12`).
+- The 4.14 kernel refuses RW ext4 mounts on these images (`EXT4-fs (dm-1): couldn't mount RDWR because of unsupported optional features (4000)`), and TWRP logs `Failed to mount '/vendor' (Permission denied)` when it tries RW first; the kernel accepts read-only mounts.
+- **Implemented fix:** all 13 logical partition entries in `recovery.fstab` now include `fsflags=ro` (TWRP parses this as `Mount_Read_Only`). Partitions mount cleanly read-only; FBE deferral for Milestone 1 is unchanged. Live ADB verification: `mount /vendor`, `mount /odm`, `mount /product`, and `mount /system_root` all succeed read-only (`ro,seclabel,relatime`), and each unmounts cleanly.

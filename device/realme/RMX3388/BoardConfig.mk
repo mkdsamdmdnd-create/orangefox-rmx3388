@@ -25,7 +25,7 @@ TARGET_OTA_ASSERT_DEVICE := RMX3388,RE54F3L1,oppo6833
 
 # Boot/Recovery image header v2 layout (verified from dumps/recovery.img)
 BOARD_BOOTIMG_HEADER_VERSION := 2
-BOARD_KERNEL_CMDLINE := bootopt=64S3,32N2,64N2 buildvariant=user
+BOARD_KERNEL_CMDLINE := bootopt=64S3,32N2,64N2 buildvariant=user androidboot.selinux=permissive
 BOARD_KERNEL_BASE := 0x40000000
 BOARD_KERNEL_OFFSET := 0x00080000
 BOARD_KERNEL_PAGESIZE := 2048

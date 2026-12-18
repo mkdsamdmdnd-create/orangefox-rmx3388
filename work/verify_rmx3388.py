@@ -47,6 +47,7 @@ REQUIRED_BINS = (
     "system/bin/gsi_flash.sh",
     "system/bin/format-data.sh",
     "system/bin/formatdata.sh",
+    "system/bin/ofox_touchfix.sh",
 )
 
 REQUIRED_DATA = (
@@ -63,6 +64,7 @@ ADAPTED_SCRIPTS = (
     "system/bin/gsi_flash.sh",
     "system/bin/format-data.sh",
     "system/bin/formatdata.sh",
+    "system/bin/ofox_touchfix.sh",
 )
 
 FORBIDDEN_SLOT_PATTERNS = (
@@ -191,6 +193,9 @@ def verify(img_path, strict_id=True):
         joined = "\n".join(active_lines)
         if "slotselect" in joined or re.search(r"_(?:a|b)\b", joined):
             errors.append(f"{fstab_path} contains A/B slotselect or _a/_b suffix")
+        for ln in active_lines:
+            if "logical" in ln and "fsflags=ro" not in ln:
+                errors.append(f"{fstab_path} logical partition missing fsflags=ro: {ln.strip()}")
     else:
         errors.append("Missing recovery.fstab in ramdisk (system/etc/recovery.fstab or etc/recovery.fstab)")
 

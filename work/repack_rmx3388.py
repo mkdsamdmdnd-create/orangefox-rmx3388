@@ -220,7 +220,7 @@ def _compute_boot_id(hdr_version, kernel, ramdisk, second, rec_dtbo, dtb):
     return digest + b"\x00" * (32 - len(digest))
 
 
-def repack(base_img, out_img, overlay_dir, fstab_path=None, allow_stock_test=False):
+def repack(base_img, out_img, overlay_dir, fstab_path=None, allow_stock_test=False, cmdline=None):
     if not os.path.isfile(base_img):
         raise SystemExit(f"Base recovery image not found: {base_img}")
 
@@ -266,6 +266,11 @@ def repack(base_img, out_img, overlay_dir, fstab_path=None, allow_stock_test=Fal
 
     # Rebuild boot header page preserving all stock addresses, flags, cmdline, extra
     hdr_page = bytearray(raw_img[:page])
+    if cmdline is not None:
+        cmd_b = cmdline.encode("utf-8")
+        if len(cmd_b) >= 512:
+            raise SystemExit(f"--cmdline too long ({len(cmd_b)} >= 512 bytes)")
+        hdr_page[64:576] = cmd_b + b"\x00" * (512 - len(cmd_b))
     struct.pack_into("<I", hdr_page, 16, len(new_ramdisk))
     new_rec_dtbo_off = hdr["rec_dtbo_off"]
     if hdr_ver >= 1 and len(rec_dtbo) > 0:
@@ -348,6 +353,10 @@ def main():
         "--allow-stock-test", action="store_true",
         help="Allow repacking non-OrangeFox test images (harness use only)"
     )
+    parser.add_argument(
+        "--cmdline", default=None,
+        help="Optional replacement kernel cmdline (<= 511 bytes)"
+    )
     args = parser.parse_args()
     base_img = args.base_img_opt or args.base_img_pos
     if not base_img:
@@ -359,6 +368,7 @@ def main():
         overlay_dir=args.ramdisk_overlay,
         fstab_path=None if args.no_fstab else args.fstab,
         allow_stock_test=args.allow_stock_test,
+        cmdline=args.cmdline,
     )
 
 

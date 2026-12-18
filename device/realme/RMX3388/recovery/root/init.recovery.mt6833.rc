@@ -1,10 +1,7 @@
 # Hardware initialization for Realme 9 5G (RMX3388 / oppo6833, MT6833)
 # Pure single-slot dynamic partitions (dedicated recovery, USB configfs musb-hdrc).
 
-import /init.recovery.usb.rc
-
 on early-init
-    # Ensure standard configfs / functionfs mount points exist cleanly
     mkdir /mnt/vendor/persist 0771 system system
 
 on init
@@ -15,16 +12,16 @@ on init
     # Provide dmctl alias alongside partdmctl
     symlink /system/bin/partdmctl /system/bin/dmctl
 
-on property:ro.boot.usbcontroller=*
-    setprop sys.usb.controller ${ro.boot.usbcontroller}
-
 on fs
     wait /dev/block/platform/bootdevice
     symlink /dev/block/platform/bootdevice /dev/block/bootdevice
     install_keyring
+    setprop sys.usb.configfs 1
+    setprop persist.sys.usb.config adb
 
 on post-fs
     start lpfix
+    start ofox_touchfix
 
 on boot
     chmod 0664 /sys/class/leds/lcd-backlight/brightness
@@ -33,22 +30,20 @@ on boot
 
     setprop sys.usb.config adb
 
-on property:sys.usb.ffs.ready=1 && property:sys.usb.config=adb && property:sys.usb.configfs=1
-    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
-
-on property:sys.usb.config=mtp && property:sys.usb.configfs=1
-    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
-
-on property:sys.usb.ffs.ready=1 && property:sys.usb.config=mtp,adb && property:sys.usb.configfs=1
-    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
-
-on property:sys.usb.ffs.ready=1 && property:sys.usb.config=fastboot && property:sys.usb.configfs=1
-    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
-
 service lpfix /system/bin/lpfix.sh status
     class main
     user root
     group root
     disabled
     oneshot
+    seclabel u:r:recovery:s0
+
+# Replaced panel (Tianma ILI7807S) uses the built-in oplus_touchpanel driver.
+# The MT6833 4.14 kernel blank/unblank path leaves the touch IRQ disable depth
+# above zero in recovery, so re-enable it while the display is on.
+service ofox_touchfix /system/bin/ofox_touchfix.sh
+    class main
+    user root
+    group root
+    disabled
     seclabel u:r:recovery:s0

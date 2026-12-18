@@ -8,19 +8,22 @@
 #   fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,keydirectory=/metadata/vold/metadata_encryption,fsverity
 
 # Logical partitions inside single-slot super (group: main)
-/system           ext4     system                                flags=display="System";logical
-/vendor           ext4     vendor                                flags=display="Vendor";logical
-/product          ext4     product                               flags=display="Product";logical
-/odm              ext4     odm                                   flags=display="ODM";logical
-/my_product       ext4     my_product                            flags=display="My Product";logical
-/my_engineering   ext4     my_engineering                        flags=display="My Engineering";logical
-/my_heytap        ext4     my_heytap                             flags=display="My Heytap";logical
-/my_stock         ext4     my_stock                              flags=display="My Stock";logical
-/my_region        ext4     my_region                             flags=display="My Region";logical
-/my_carrier       ext4     my_carrier                            flags=display="My Carrier";logical
-/my_preload       ext4     my_preload                            flags=display="My Preload";logical
-/my_company       ext4     my_company                            flags=display="My Company";logical
-/my_manifest      ext4     my_manifest                           flags=display="My Manifest";logical
+# fsflags=ro: the stock 4.14 kernel rejects RW ext4 mounts when a partition
+# uses the newer ext4 feature bit 0x4000 (unsupported optional features),
+# but mounts them read-only without error. Keep these read-only.
+/system           ext4     system                                flags=display="System";logical;fsflags=ro
+/vendor           ext4     vendor                                flags=display="Vendor";logical;fsflags=ro
+/product          ext4     product                               flags=display="Product";logical;fsflags=ro
+/odm              ext4     odm                                   flags=display="ODM";logical;fsflags=ro
+/my_product       ext4     my_product                            flags=display="My Product";logical;fsflags=ro
+/my_engineering   ext4     my_engineering                        flags=display="My Engineering";logical;fsflags=ro
+/my_heytap        ext4     my_heytap                             flags=display="My Heytap";logical;fsflags=ro
+/my_stock         ext4     my_stock                              flags=display="My Stock";logical;fsflags=ro
+/my_region        ext4     my_region                             flags=display="My Region";logical;fsflags=ro
+/my_carrier       ext4     my_carrier                            flags=display="My Carrier";logical;fsflags=ro
+/my_preload       ext4     my_preload                            flags=display="My Preload";logical;fsflags=ro
+/my_company       ext4     my_company                            flags=display="My Company";logical;fsflags=ro
+/my_manifest      ext4     my_manifest                           flags=display="My Manifest";logical;fsflags=ro
 
 # Data / Cache / Metadata
 /data             f2fs     /dev/block/by-name/userdata           flags=display="Data";wipeingui

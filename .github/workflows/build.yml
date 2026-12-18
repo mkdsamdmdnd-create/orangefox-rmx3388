@@ -29,7 +29,7 @@ jobs:
           fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils clang cpio gzip make p7zip-full python3
+            binutils clang cpio gzip make p7zip-full python3 python3-yaml
 
       - name: Syntax, permission, shebang, ELF & FOX_* placement audit
         run: |
@@ -190,6 +190,19 @@ jobs:
           rm -rf "${OFOX_SRC}/device/realme/RMX3388"
           mkdir -p "${OFOX_SRC}/device/realme"
           cp -a "${GITHUB_WORKSPACE}/repo/device/realme/RMX3388" "${OFOX_SRC}/device/realme/RMX3388"
+
+          # Apply local bootable/recovery patch: fix /dev/mtp_usb double-open (-EBUSY)
+          MTP_PATCH="${GITHUB_WORKSPACE}/repo/patches/bootable_recovery/0003-fix-mtp-dev-handle.patch"
+          test -f "$MTP_PATCH"
+          if git -C "${OFOX_SRC}/bootable/recovery" apply --check "$MTP_PATCH" 2>/dev/null; then
+            git -C "${OFOX_SRC}/bootable/recovery" apply "$MTP_PATCH"
+            echo "Applied MTP fix patch to bootable/recovery"
+          elif git -C "${OFOX_SRC}/bootable/recovery" apply --reverse --check "$MTP_PATCH" 2>/dev/null; then
+            echo "MTP fix patch already applied to bootable/recovery"
+          else
+            echo "ERROR: MTP fix patch does not apply cleanly to bootable/recovery" >&2
+            exit 1
+          fi
 
       - name: Audit synced fox_12.1 flags & build recoveryimage
         shell: bash

@@ -12,6 +12,8 @@ import sys
 import tempfile
 import unittest
 
+import yaml
+
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(TOOLS_DIR, ".."))
 DT_DIR = os.path.join(REPO_ROOT, "device", "realme", "RMX3388")
@@ -47,6 +49,7 @@ SHELL_SCRIPTS = (
     "gsi_flash.sh",
     "format-data.sh",
     "formatdata.sh",
+    "ofox_touchfix.sh",
 )
 
 PREBUILT_ELFS = (
@@ -250,7 +253,10 @@ class TestRMX3388OrangeFox(unittest.TestCase):
         for part in SUPER_LOGICAL_PARTS:
             self.assertRegex(
                 joined,
-                re.compile(rf"^/{re.escape(part)}\s+ext4\s+{re.escape(part)}\b.*logical", re.MULTILINE),
+                re.compile(
+                    rf"^/{re.escape(part)}\s+ext4\s+{re.escape(part)}\b.*logical;fsflags=ro",
+                    re.MULTILINE,
+                ),
             )
 
         rc = _read(os.path.join(DT_DIR, "recovery", "root", "init.recovery.mt6833.rc"))
@@ -258,8 +264,88 @@ class TestRMX3388OrangeFox(unittest.TestCase):
         self.assertIn('sys.usb.controller "musb-hdrc"', rc)
         self.assertIn("symlink /system/bin/partdmctl /system/bin/dmctl", rc)
         self.assertIn("/sys/class/leds/lcd-backlight/brightness", rc)
+        self.assertIn("start ofox_touchfix", rc)
+        self.assertNotIn("ofox_diag", rc)
         for legacy in ("nvt-touch-resume", "touch_probe", "mirror_slot0", "payload_tool"):
             self.assertNotIn(legacy, rc)
+
+        usb_rc = _read(os.path.join(DT_DIR, "recovery", "root", "init.recovery.usb.rc"))
+        self.assertIn("functions/mtp.gs0", usb_rc)
+        self.assertIn("idProduct 0x4ee2", usb_rc)
+        self.assertIn("functions/ffs.adb", usb_rc)
+        self.assertIn("functions/ffs.fastboot", usb_rc)
+        self.assertIn("device/cmode 1", usb_rc)
+        self.assertIn("write /config/usb_gadget/g1/os_desc/use 1", usb_rc)
+        self.assertIn("write /config/usb_gadget/g1/os_desc/b_vendor_code 0x1", usb_rc)
+        self.assertIn('write /config/usb_gadget/g1/os_desc/qw_sign "MSFT100"', usb_rc)
+        self.assertIn(
+            "symlink /config/usb_gadget/g1/configs/b.1 /config/usb_gadget/g1/os_desc/b.1",
+            usb_rc,
+        )
+        self.assertIn("setprop sys.usb.ffs.mtp.ready 1", usb_rc)
+
+        # Composite mtp,adb must bind MTP as f1 and ADB as f2 (Windows order)
+        m = re.search(
+            r"on property:sys\.usb\.ffs\.ready=1 && property:sys\.usb\.config=mtp,adb && property:sys\.usb\.configfs=1\n"
+            r"((?:[ \t]+.*\n?)*)",
+            usb_rc,
+        )
+        self.assertIsNotNone(m, "Missing mtp,adb configfs trigger block")
+        block = m.group(1)
+        self.assertIn(
+            "symlink /config/usb_gadget/g1/functions/mtp.gs0 /config/usb_gadget/g1/configs/b.1/f1",
+            block,
+        )
+        self.assertIn(
+            "symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f2",
+            block,
+        )
+        self.assertNotIn("functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1", block)
+        self.assertIn("setprop sys.usb.ffs.mtp.ready 1", block)
+
+        # Device tree must carry the verified init.rc/prop.default overrides for CI
+        init_rc = _read(os.path.join(
+            DT_DIR, "recovery", "root", "system", "etc", "init", "hw", "init.rc"
+        ))
+        self.assertIn("import /init.recovery.usb.rc", init_rc)
+        self.assertIn("setprop sys.usb.configfs 1", init_rc)
+        self.assertNotIn("setprop sys.usb.configfs 0", init_rc)
+        self.assertIn(
+            "service adbd /system/bin/adbd --root_seclabel=u:r:recovery:s0", init_rc
+        )
+        prop_default = _read(os.path.join(DT_DIR, "recovery", "root", "prop.default"))
+        self.assertIn("persist.sys.usb.config=adb", prop_default)
+
+    def test_mtp_patch_and_ci_wiring(self):
+        patch_path = os.path.join(
+            REPO_ROOT, "patches", "bootable_recovery", "0003-fix-mtp-dev-handle.patch"
+        )
+        self.assertTrue(os.path.isfile(patch_path), "Missing MTP fix patch")
+        patch = _read(patch_path)
+        for token in (
+            "MtpDevHandle.cpp",
+            "mFd.reset();",
+            "open(mtp_dev_path, O_RDWR)",
+            "MTPE(\"cannot open %s: %s\", mtp_dev_path, strerror(errno))",
+            "MtpServer.cpp",
+            "twmtp_MtpServer::start()",
+            "open(mtp_device, O_RDWR)",
+        ):
+            self.assertIn(token, patch, f"MTP patch missing token: {token}")
+        self.assertIn(
+            "-            mHandle = aio_compat ? new MtpFfsCompatHandle(controlFd) : new MtpFfsHandle(controlFd);",
+            patch,
+        )
+
+        workflow = _read(os.path.join(REPO_ROOT, ".github", "workflows", "build.yml"))
+        data = yaml.safe_load(workflow)
+        self.assertIn("build-orangefox", data["jobs"])
+        run_text = "\n".join(
+            step.get("run", "")
+            for step in data["jobs"]["build-orangefox"]["steps"]
+        )
+        self.assertIn("patches/bootable_recovery/0003-fix-mtp-dev-handle.patch", run_text)
+        self.assertIn('git -C "${OFOX_SRC}/bootable/recovery" apply', run_text)
 
     def test_bin_scripts_permissions_syntax_and_hooks(self):
         for name in SHELL_SCRIPTS + PREBUILT_ELFS:
