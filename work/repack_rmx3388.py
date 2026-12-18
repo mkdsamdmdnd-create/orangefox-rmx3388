@@ -188,6 +188,28 @@ def _apply_overlay(entries, overlay_items):
             )
             order.append(rel)
 
+    # Local repack fallback: never freeze prop.default, but keep ADB on in the
+    # base image's prop.default (CI builds get this from device system.prop).
+    prop_entry = by_name.get("prop.default")
+    if prop_entry is not None and (prop_entry["mode"] & 0o170000) != 0o040000:
+        raw = prop_entry["data"]
+        text = raw.decode("utf-8", errors="surrogateescape")
+        out_lines = []
+        seen_usb = False
+        for line in text.splitlines():
+            if line.startswith("persist.sys.usb.config="):
+                if not seen_usb:
+                    out_lines.append("persist.sys.usb.config=adb")
+                    seen_usb = True
+                continue
+            out_lines.append(line)
+        if not seen_usb:
+            out_lines.append("persist.sys.usb.config=adb")
+        new_text = "\n".join(out_lines)
+        if text.endswith("\n"):
+            new_text += "\n"
+        prop_entry["data"] = new_text.encode("utf-8", errors="surrogateescape")
+
     # Refresh ramdisk-files.txt / ramdisk-files.sha256sum if base image includes them
     file_names = sorted(n for n in order if (by_name[n]["mode"] & 0o170000) != 0o040000)
     if "ramdisk-files.txt" in by_name:

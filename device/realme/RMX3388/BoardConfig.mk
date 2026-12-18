@@ -102,6 +102,7 @@ BOARD_AVB_RECOVERY_ROLLBACK_INDEX_LOCATION := 1
 TW_INCLUDE_CRYPTO := true
 TW_INCLUDE_CRYPTO_FBE := true
 TW_INCLUDE_FBE_METADATA_DECRYPT := true
+TARGET_SYSTEM_PROP += $(DEVICE_PATH)/system.prop
 
 # Display & Recovery Configuration (stock UI, clean boot)
 TW_THEME := portrait_hdpi

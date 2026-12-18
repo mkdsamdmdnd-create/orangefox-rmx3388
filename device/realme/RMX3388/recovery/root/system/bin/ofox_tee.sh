@@ -2,6 +2,10 @@
 # Start stock RMX3388 Trustonic TEE services early so the kernel RPMB
 # session and keymaster HAL are ready before OrangeFox decrypts /data.
 
+# Keep stock Android 11 TEE/HAL libraries in /vendor/lib64 ahead of the
+# Android 12 libraries built by CI for OrangeFox in /system/lib64.
+export LD_LIBRARY_PATH=/vendor/lib64:/vendor/lib64/hw:/system/lib64:/system/lib64/hw
+
 # Wait for the Trustonic TEE device node from ueventd.
 i=0
 while [ ! -c /dev/mobicore-user ] && [ $i -lt 50 ]; do
@@ -21,7 +25,7 @@ while [ ! -e /mnt/vendor/persist/mcRegistry/Store_1.tf ] && [ $i -lt 50 ]; do
     i=$((i + 1))
 done
 
-/system/bin/android.hardware.keymaster@4.0-service.trustonic \
+/vendor/bin/hw/android.hardware.keymaster@4.0-service.trustonic \
     >/tmp/ofox_keymaster.log 2>&1 &
 /vendor/bin/hw/android.hardware.gatekeeper@1.0-service \
     >/tmp/ofox_gatekeeper.log 2>&1 &

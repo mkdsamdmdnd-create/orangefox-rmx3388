@@ -2,8 +2,8 @@
 # Pure single-slot dynamic partitions (slot-count: 0, dedicated recovery partition).
 # Logical partition list verified from dumps/telemetry/lpdump.txt.
 #
-# FBE/metadata encryption flags are read from /etc/additional.fstab, which TWRP
-# generates from the stock /vendor/etc/fstab.mt6833 at runtime:
+# FBE/metadata encryption flags are set directly on /data below so decryption
+# does not depend on /vendor being mounted for /etc/additional.fstab:
 #   fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,keydirectory=/metadata/vold/metadata_encryption,fsverity
 # Decryption requires TW_INCLUDE_CRYPTO + metadata FBE decrypt and the early
 # Trustonic TEE services in init.recovery.mt6833.rc.
@@ -27,7 +27,7 @@
 /my_manifest      ext4     my_manifest                           flags=display="My Manifest";logical;fsflags=ro
 
 # Data / Cache / Metadata
-/data             f2fs     /dev/block/by-name/userdata           flags=display="Data";wipeingui
+/data             f2fs     /dev/block/by-name/userdata           flags=display="Data";wipeingui;fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized;keydirectory=/metadata/vold/metadata_encryption;wrappedkey
 /cache            ext4     /dev/block/by-name/cache              flags=display="Cache";wipeingui;wipeduringfactoryreset
 /metadata         ext4     /dev/block/by-name/metadata           flags=display="Metadata";backup=1;wipeingui;wipeduringfactoryreset
 

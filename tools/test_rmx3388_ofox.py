@@ -141,6 +141,7 @@ class TestRMX3388OrangeFox(unittest.TestCase):
             "TW_INCLUDE_CRYPTO := true",
             "TW_INCLUDE_CRYPTO_FBE := true",
             "TW_INCLUDE_FBE_METADATA_DECRYPT := true",
+            "TARGET_SYSTEM_PROP += $(DEVICE_PATH)/system.prop",
         )
         for tok in required_tokens:
             self.assertIn(tok, board_cfg, f"Missing in BoardConfig.mk: {tok}")
@@ -246,8 +247,12 @@ class TestRMX3388OrangeFox(unittest.TestCase):
         joined = "\n".join(active_lines)
         self.assertNotIn("slotselect", joined)
         self.assertNotRegex(joined, r"_(?:a|b)\b")
-        self.assertNotIn("fileencryption=", joined)
         self.assertRegex(joined, re.compile(r"^/data\s+f2fs\s+/dev/block/by-name/userdata\b", re.MULTILINE))
+        data_line = next((l for l in active_lines if l.startswith("/data ")), "")
+        self.assertIn('flags=display="Data";wipeingui;', data_line)
+        self.assertIn("fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized", data_line)
+        self.assertIn("keydirectory=/metadata/vold/metadata_encryption", data_line)
+        self.assertIn("wrappedkey", data_line)
         self.assertRegex(joined, re.compile(r"^/cache\s+ext4\s+/dev/block/by-name/cache\b", re.MULTILINE))
         self.assertRegex(joined, re.compile(r"^/metadata\s+ext4\s+/dev/block/by-name/metadata\b", re.MULTILINE))
         for p in ("/boot", "/recovery", "/dtbo", "/vbmeta", "/vbmeta_system", "/vbmeta_vendor", "/external_sd", "/usb-otg"):
@@ -309,7 +314,7 @@ class TestRMX3388OrangeFox(unittest.TestCase):
         self.assertNotIn("functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1", block)
         self.assertIn("setprop sys.usb.ffs.mtp.ready 1", block)
 
-        # Device tree must carry the verified init.rc/prop.default overrides for CI
+        # Device tree must carry the verified init.rc override and system.prop for CI
         init_rc = _read(os.path.join(
             DT_DIR, "recovery", "root", "system", "etc", "init", "hw", "init.rc"
         ))
@@ -319,9 +324,9 @@ class TestRMX3388OrangeFox(unittest.TestCase):
         self.assertIn(
             "service adbd /system/bin/adbd --root_seclabel=u:r:recovery:s0", init_rc
         )
-        prop_default = _read(os.path.join(DT_DIR, "recovery", "root", "prop.default"))
-        self.assertIn("persist.sys.usb.config=adb", prop_default)
+        system_prop = _read(os.path.join(DT_DIR, "system.prop"))
         for prop in (
+            "persist.sys.usb.config=adb",
             "ro.hardware.kmsetkey=trustonic",
             "ro.vendor.mtk_trustonic_tee_support=1",
             "fbe.metadata.wrappedkey=true",
@@ -333,35 +338,49 @@ class TestRMX3388OrangeFox(unittest.TestCase):
             "ro.crypto.dm_default_key.options_format.version=2",
             "ro.crypto.volume.options=::v2",
         ):
-            self.assertIn(prop, prop_default, f"Missing crypto property: {prop}")
+            self.assertIn(prop, system_prop, f"Missing system property: {prop}")
+        self.assertFalse(
+            os.path.exists(os.path.join(DT_DIR, "recovery", "root", "prop.default")),
+            "Frozen prop.default must not be in recovery/root; use system.prop",
+        )
 
         root_dir = os.path.join(DT_DIR, "recovery", "root")
         tee_sh = _read(os.path.join(root_dir, "system", "bin", "ofox_tee.sh"))
+        self.assertIn("export LD_LIBRARY_PATH=/vendor/lib64:/vendor/lib64/hw:/system/lib64:/system/lib64/hw", tee_sh)
+        self.assertIn("/vendor/bin/hw/android.hardware.keymaster@4.0-service.trustonic", tee_sh)
         self.assertIn("mcDriverDaemon --P1 /mnt/vendor/persist/mcRegistry", tee_sh)
         self.assertNotIn("*.drbin", tee_sh, "Do not pass all -r drbins: it exhausts Trustonic sessions")
         vendor_manifest = _read(os.path.join(root_dir, "vendor", "etc", "vintf", "manifest.xml"))
         self.assertIn("@1.0::IGatekeeper/default", vendor_manifest)
         self.assertIn("@4.0::IKeymasterDevice/default", vendor_manifest)
-        self.assertTrue(os.path.islink(os.path.join(root_dir, "vendor", "lib64", "hw", "gatekeeper.mt6833.so")))
+        self.assertTrue(os.path.isfile(os.path.join(root_dir, "system", "etc", "vintf", "manifest.xml")))
+        self.assertFalse(os.path.exists(os.path.join(root_dir, "system", "lib64")))
+        for name in os.listdir(os.path.join(root_dir, "system", "etc", "vintf")):
+            self.assertFalse(name.startswith("compatibility_matrix"), f"Unexpected system VINTF matrix: {name}")
+        for link in ("gatekeeper.mt6833.so", "gatekeeper.oppo6833.so", "gatekeeper.default.so"):
+            self.assertTrue(os.path.islink(os.path.join(root_dir, "vendor", "lib64", "hw", link)))
         for rel in (
-            "system/bin/android.hardware.keymaster@4.0-service.trustonic",
+            "vendor/bin/hw/android.hardware.keymaster@4.0-service.trustonic",
             "vendor/bin/mcDriverDaemon",
             "vendor/bin/hw/android.hardware.gatekeeper@1.0-service",
+            "vendor/lib64/android.hardware.keymaster@4.0.so",
             "vendor/lib64/libMcClient.so",
+            "vendor/lib64/libTEECommon.so",
+            "vendor/lib64/libkeymaster4.so",
+            "vendor/lib64/libkeymaster4support.so",
+            "vendor/lib64/libkeystore_parcelables.so",
+            "vendor/lib64/libsoft_attestation_cert.so",
             "vendor/lib64/hw/libMcGatekeeper.so",
-            "system/lib64/libTEECommon.so",
-            "system/lib64/libkeymaster4support.so",
-            "system/lib64/libkeystore_parcelables.so",
-            "system/lib64/libsoft_attestation_cert.so",
         ):
             p = os.path.join(root_dir, rel)
             self.assertTrue(os.path.isfile(p) and os.path.getsize(p) > 0, f"Missing TEE asset: {rel}")
+        self.assertFalse(os.path.exists(os.path.join(root_dir, "vendor", "lib64", "libgsi.so")))
         mc_dir = os.path.join(root_dir, "vendor", "app", "mcRegistry")
         mc_names = os.listdir(mc_dir)
         for suffix in (".drbin", ".tlbin", ".tabin"):
             self.assertTrue(any(n.endswith(suffix) for n in mc_names), f"mcRegistry missing {suffix} files")
         for exe in (
-            "system/bin/android.hardware.keymaster@4.0-service.trustonic",
+            "vendor/bin/hw/android.hardware.keymaster@4.0-service.trustonic",
             "system/bin/ofox_tee.sh",
             "vendor/bin/mcDriverDaemon",
             "vendor/bin/hw/android.hardware.gatekeeper@1.0-service",
@@ -399,6 +418,75 @@ class TestRMX3388OrangeFox(unittest.TestCase):
         )
         self.assertIn("patches/bootable_recovery/0003-fix-mtp-dev-handle.patch", run_text)
         self.assertIn('git -C "${OFOX_SRC}/bootable/recovery" apply', run_text)
+        self.assertIn("patches/apply_mtp_fix.py", run_text)
+        self.assertIn('python3 "$MTP_HELPER" "${OFOX_SRC}/bootable/recovery"', run_text)
+
+        helper = os.path.join(REPO_ROOT, "patches", "apply_mtp_fix.py")
+        self.assertTrue(os.path.isfile(helper), "Missing MTP fallback helper")
+        self.assertEqual(subprocess.run([sys.executable, "-m", "py_compile", helper]).returncode, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "recovery")
+            ffs = os.path.join(src, "mtp", "ffs")
+            os.makedirs(ffs)
+            with open(os.path.join(ffs, "MtpDevHandle.cpp"), "w", encoding="utf-8") as f:
+                f.write(
+                    "#include <unistd.h>\n\n#include \"MtpDevHandle.h\"\n\n"
+                    "int MtpDevHandle::start(bool /* ptp */) {\n"
+                    "\tmFd.reset(TEMP_FAILURE_RETRY(open(mtp_dev_path, O_RDWR)));\n"
+                    "\tif (mFd == -1) return -1;\n"
+                    "\treturn 0;\n"
+                    "}\n"
+                )
+            with open(os.path.join(ffs, "MtpServer.cpp"), "w", encoding="utf-8") as f:
+                f.write(
+                    "void MtpServer::run() {\n"
+                    "\tif (mHandle->start(mPtp)) {\n"
+                    "\t\tMTPE(\"Failed to start usb driver!\\n\");\n"
+                    "\t\tmHandle->close();\n"
+                    "        int controlFd = open(FFS_MTP_EP0, O_RDWR);\n"
+                    "        bool ffs_ok = access(FFS_MTP_EP0, W_OK) == 0;\n"
+                    "        if (ffs_ok) {\n"
+                    "            bool aio_compat = android::base::GetBoolProperty(\"sys.usb.ffs.aio_compat\", false);\n"
+                    "            mHandle = aio_compat ? new MtpFfsCompatHandle(controlFd) : new MtpFfsHandle(controlFd);\n"
+                    "            mHandle->writeDescriptors(mPtp);\n"
+                    "        } else {\n"
+                    "            mHandle = new MtpDevHandle(controlFd);\n"
+                    "        }\n"
+                    "\t\treturn;\n"
+                    "\t}\n"
+                    "}\n"
+                )
+            with open(os.path.join(ffs, "mtp_MtpServer.cpp"), "w", encoding="utf-8") as f:
+                f.write(
+                    "void twmtp_MtpServer::start()\n{\n"
+                    "\tif (use_ffs) {\n"
+                    "\t\tMTPD(\"Opening FFS EPO\\n\");\n"
+                    "\t\tcontrolFd = open(FFS_MTP_EP0, O_RDWR);\n"
+                    "\t} else {\n"
+                    "\t\tcontrolFd = open(mtp_device, O_WRONLY);\n"
+                    "\t}\n"
+                    "}\n"
+                )
+            r = subprocess.run([sys.executable, helper, src], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            dev_cpp = _read(os.path.join(ffs, "MtpDevHandle.cpp"))
+            self.assertIn('#include "MtpDebug.h"', dev_cpp)
+            self.assertIn("mFd.reset();\n\tmFd.reset(TEMP_FAILURE_RETRY(open(mtp_dev_path, O_RDWR)));", dev_cpp)
+            srv_cpp = _read(os.path.join(ffs, "MtpServer.cpp"))
+            self.assertIn("twmtp_MtpServer::start() calls run() again", srv_cpp)
+            self.assertNotIn("FFS_MTP_EP0", srv_cpp)
+            mtp_cpp = _read(os.path.join(ffs, "mtp_MtpServer.cpp"))
+            self.assertIn("controlFd = open(mtp_device, O_RDWR);", mtp_cpp)
+            self.assertNotIn("O_WRONLY", mtp_cpp)
+            # Idempotent second run
+            r2 = subprocess.run([sys.executable, helper, src], capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            # Missing target must fail loudly
+            with open(os.path.join(ffs, "mtp_MtpServer.cpp"), "w", encoding="utf-8") as f:
+                f.write("void twmtp_MtpServer::start() {}\n")
+            r3 = subprocess.run([sys.executable, helper, src], capture_output=True, text=True)
+            self.assertNotEqual(r3.returncode, 0)
 
     def test_bin_scripts_permissions_syntax_and_hooks(self):
         for name in SHELL_SCRIPTS + PREBUILT_ELFS:
@@ -527,6 +615,9 @@ class TestRMX3388OrangeFox(unittest.TestCase):
                     dict(ino=4, mode=0o100644, uid=0, gid=0, nlink=1, mtime=0,
                          devmajor=0, devminor=0, rdevmajor=0, rdevminor=0,
                          name="ramdisk-files.sha256sum", data=b""),
+                    dict(ino=5, mode=0o100644, uid=0, gid=0, nlink=1, mtime=0,
+                         devmajor=0, devminor=0, rdevmajor=0, rdevminor=0,
+                         name="prop.default", data=b"ro.build.id=TEST\npersist.sys.usb.config=none\n"),
                 ],
             )
             size = repack_rmx3388.repack(
@@ -552,6 +643,9 @@ class TestRMX3388OrangeFox(unittest.TestCase):
             sha_lines = entries["ramdisk-files.sha256sum"].decode("utf-8").splitlines()
             expected_lpfix = hashlib.sha256(entries["system/bin/lpfix.sh"]).hexdigest()
             self.assertIn(f"{expected_lpfix}  /system/bin/lpfix.sh", sha_lines)
+            prop_txt = entries["prop.default"].decode("utf-8")
+            self.assertIn("persist.sys.usb.config=adb", prop_txt)
+            self.assertNotIn("persist.sys.usb.config=none", prop_txt)
 
     def test_gitignore_blocks_dumps_and_outputs(self):
         gi = _read(os.path.join(REPO_ROOT, ".gitignore"))

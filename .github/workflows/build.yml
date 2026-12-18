@@ -193,15 +193,17 @@ jobs:
 
           # Apply local bootable/recovery patch: fix /dev/mtp_usb double-open (-EBUSY)
           MTP_PATCH="${GITHUB_WORKSPACE}/repo/patches/bootable_recovery/0003-fix-mtp-dev-handle.patch"
+          MTP_HELPER="${GITHUB_WORKSPACE}/repo/patches/apply_mtp_fix.py"
           test -f "$MTP_PATCH"
+          test -f "$MTP_HELPER"
           if git -C "${OFOX_SRC}/bootable/recovery" apply --check "$MTP_PATCH" 2>/dev/null; then
             git -C "${OFOX_SRC}/bootable/recovery" apply "$MTP_PATCH"
             echo "Applied MTP fix patch to bootable/recovery"
           elif git -C "${OFOX_SRC}/bootable/recovery" apply --reverse --check "$MTP_PATCH" 2>/dev/null; then
             echo "MTP fix patch already applied to bootable/recovery"
           else
-            echo "ERROR: MTP fix patch does not apply cleanly to bootable/recovery" >&2
-            exit 1
+            echo "MTP patch context differs; trying strict block fallback helper"
+            python3 "$MTP_HELPER" "${OFOX_SRC}/bootable/recovery"
           fi
 
       - name: Audit synced fox_12.1 flags & build recoveryimage
