@@ -214,9 +214,20 @@ jobs:
           export GOMAXPROCS=2
           export OUT_DIR_COMMON_BASE="$OFOX_OUT"
 
+          # AOSP/OrangeFox envsetup.sh, lunch, and mka use `[ cond ] && ...` idioms that return 1 under `set -e`
+          set +e
           source build/envsetup.sh
+          command -v lunch >/dev/null && command -v mka >/dev/null || {
+            echo "ERROR: build/envsetup.sh failed to initialize lunch/mka" >&2
+            exit 1
+          }
           source device/realme/RMX3388/fox_RMX3388.sh
           lunch twrp_RMX3388-eng
+          LUNCH_RC=$?
+          if [ "$LUNCH_RC" -ne 0 ]; then
+            echo "ERROR: lunch twrp_RMX3388-eng failed with exit code $LUNCH_RC" >&2
+            exit "$LUNCH_RC"
+          fi
 
           renice -n 10 $$ >/dev/null 2>&1 || true
 
@@ -238,9 +249,12 @@ jobs:
           MON_PID=$!
 
           mka -j3 adbd recoveryimage
+          MKA_RC=$?
 
           cleanup_mon
           trap - EXIT
+          set -eo pipefail
+          exit "$MKA_RC"
 
       - name: Verify built recovery image, ramdisk & hashes
         run: |
