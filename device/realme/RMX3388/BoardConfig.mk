@@ -39,7 +39,15 @@ BOARD_MKBOOTIMG_ARGS += \
     --ramdisk_offset $(BOARD_RAMDISK_OFFSET) \
     --tags_offset $(BOARD_KERNEL_TAGS_OFFSET) \
     --dtb_offset $(BOARD_DTB_OFFSET) \
-    --header_version $(BOARD_BOOTIMG_HEADER_VERSION)
+    --header_version $(BOARD_BOOTIMG_HEADER_VERSION) \
+    --os_version 11.0.0 \
+    --os_patch_level 2022-05-05
+
+# Security patch level must match the stock ROM (2022-05-05) so the
+# Trustonic keymaster TEE accepts the metadata/FBE key blob created by stock.
+PLATFORM_SECURITY_PATCH := 2022-05-05
+BOOT_SECURITY_PATCH := 2022-05-05
+VENDOR_SECURITY_PATCH := 2022-05-05
 
 TARGET_PREBUILT_KERNEL := $(DEVICE_PATH)/prebuilt/kernel
 TARGET_PREBUILT_DTB := $(DEVICE_PATH)/prebuilt/dtb/RMX3388.dtb

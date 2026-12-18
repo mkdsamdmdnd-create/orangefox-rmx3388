@@ -10,3 +10,8 @@ ro.crypto.uses_fs_ioc_add_encryption_key=true
 ro.crypto.volume.metadata.method=dm-default-key
 ro.crypto.dm_default_key.options_format.version=2
 ro.crypto.volume.options=::v2
+
+# Match stock ROM security patch level (2022-05-05) so Trustonic keymaster
+# accepts the metadata/FBE key blob created by the stock system.
+ro.build.version.security_patch=2022-05-05
+ro.vendor.build.security_patch=2022-05-05
