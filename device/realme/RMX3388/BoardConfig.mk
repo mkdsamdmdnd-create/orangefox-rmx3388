@@ -61,7 +61,9 @@ TARGET_USERIMAGES_USE_F2FS := true
 BOARD_HAS_LARGE_FILESYSTEM := true
 TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/recovery.fstab
 
-# Dynamic partitions (exact group & logical list from dumps/telemetry/lpdump.txt)
+# Dynamic partitions (exact group & size from dumps/telemetry/lpdump.txt).
+# AOSP build/make/core/config.mk restricts BOARD_MAIN_PARTITION_LIST to AOSP standard names;
+# Realme OEM my_* logical partitions are registered via TW_INCLUDE_LOGICAL + recovery.fstab.
 BOARD_SUPER_PARTITION_SIZE := 10737418240
 BOARD_SUPER_PARTITION_GROUPS := main
 BOARD_MAIN_SIZE := 10735321088
@@ -69,7 +71,8 @@ BOARD_MAIN_PARTITION_LIST := \
     system \
     vendor \
     product \
-    odm \
+    odm
+TW_INCLUDE_LOGICAL := \
     my_product \
     my_engineering \
     my_heytap \

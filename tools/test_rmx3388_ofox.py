@@ -145,6 +145,19 @@ class TestRMX3388OrangeFox(unittest.TestCase):
                 f"Logical partition {part} missing in BoardConfig.mk",
             )
 
+        # Ensure BOARD_MAIN_PARTITION_LIST only uses AOSP-allowed names (config.mk check)
+        m = re.search(
+            r"BOARD_MAIN_PARTITION_LIST\s*:=\s*((?:[^\n#\\]*\\\n)*[^\n#]*)",
+            board_cfg,
+        )
+        self.assertIsNotNone(m, "BOARD_MAIN_PARTITION_LIST missing")
+        main_parts = [p for p in m.group(1).replace("\\", " ").split() if p]
+        valid_aosp = {"system", "vendor", "product", "system_ext", "odm", "vendor_dlkm", "odm_dlkm"}
+        self.assertTrue(
+            set(main_parts).issubset(valid_aosp),
+            f"Invalid AOSP partition(s) in BOARD_MAIN_PARTITION_LIST: {set(main_parts) - valid_aosp}",
+        )
+
         # Milestone 1: no FBE crypto flags or A/B recovery-as-boot flags
         for forbidden in (
             "TW_INCLUDE_CRYPTO",
