@@ -51,6 +51,7 @@ SHELL_SCRIPTS = (
     "formatdata.sh",
     "ofox_touchfix.sh",
     "ofox_tee.sh",
+    "rebootsystem.sh",
 )
 
 PREBUILT_ELFS = (
